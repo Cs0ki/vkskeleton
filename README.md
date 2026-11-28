@@ -21,7 +21,11 @@ Not affiliated with or endorsed by the Sven Co-op team or Valve.
 
 - **World**: textures + lightmaps (two texture units), perspective-correct
   mapping, alpha test, blending and depth/stencil state, emulating the
-  fixed-function subset the engine uses.
+  fixed-function subset the engine uses. Opaque brush polygons are coalesced
+  into one Vulkan draw per texture/state chain (`VKSKELETON_WORLD_BATCH=0`
+  disables this). The fragment shader also specializes away the lightmap
+  sample and alpha test when the draw state does not need them
+  (`VKSKELETON_SHADER_SPEC=0` disables this).
 - **Models, sprites, HUD, menus, console text.**
 - **Mirrors**: framebuffer→texture copies (`glCopyTexSubImage2D`), mid-frame
   clears, stencil, user clip planes.
@@ -36,19 +40,35 @@ Not affiliated with or endorsed by the Sven Co-op team or Valve.
 
 ## Requirements
 
-- Linux, Sven Co-op (Steam, Linux build), Steam running.
-- A Vulkan driver with 32-bit support (e.g. `mesa-vulkan-drivers:i386`).
-- Build tools: `gcc` and `binutils` with `-m32` support, `python3`,
-  Vulkan and X11 headers (`libvulkan-dev`, `libx11-dev`), and the 32-bit
-  runtime libraries `libc6:i386` and `libx11-6:i386`.
-- Optional: `spirv-tools` (`spirv-val`) to validate the generated shaders.
+- Linux/x86, Sven Co-op (Steam, Linux build), Steam running.
+- A Vulkan driver with 32-bit support (e.g. `lib32-vulkan-icd-loader`,
+  `libvulkan1:i386`, `vulkan-loader.i686`).
+- `python3`, a C compiler that can build `-m32` (`gcc` or `clang`),
+  Vulkan/X11 headers, and the 32-bit libc/libm/libX11 runtime libraries.
+  `build.sh` detects those by ELF class, so both `/usr/lib32` (Arch) and
+  `/usr/lib/i386-linux-gnu` (Debian) work without editing the script.
+
+| Distro | Packages |
+|---|---|
+| Arch / CachyOS | `sudo pacman -S base-devel vulkan-headers lib32-glibc lib32-gcc-libs lib32-libx11 lib32-vulkan-icd-loader` |
+| Debian / Ubuntu | `sudo dpkg --add-architecture i386 && sudo apt install build-essential gcc-multilib python3 libvulkan-dev:i386 libx11-dev:i386` |
+| Fedora | `sudo dnf install gcc python3 vulkan-headers vulkan-loader-devel.i686 glibc-devel.i686 libX11-devel.i686` |
+| openSUSE | `sudo zypper install gcc python3 vulkan-devel glibc-devel-32bit libX11-devel-32bit` |
+
+- Optional: `spirv-tools` (`spirv-val`) validates the generated shaders.
   No shader compiler is needed; SPIR-V is emitted by `tools/gen_shaders.py`.
 
 ## Build
 
 ```sh
 ./build.sh          # -> build/vkskeleton.so
+make                # same
+make verify         # build, then ldd -r build/vkskeleton.so
 ```
+
+Overrides: `CC=clang`, `PYTHON=python3`, `CFLAGS=...`, `LDFLAGS=...`, and
+`VKSKELETON_LIBDIR=/path1:/path2` (colon-separated search path for the 32-bit
+libraries). Extra `CFLAGS`/`LDFLAGS` are appended to the generated flags.
 
 ## Play
 
@@ -81,6 +101,8 @@ stock OpenGL renderer.
 | `VKSKELETON_STUDIO=0` | draw all models through the engine (disables the model fast path) |
 | `VKSKELETON_GPU_SKIN=0` | skin and light fast-path models on the CPU instead of the GPU |
 | `VKSKELETON_RENDER_THREAD=0` | record/submit/present Vulkan frames on the game thread instead of a separate render thread (on by default) |
+| `VKSKELETON_WORLD_BATCH=0` | keep each opaque brush polygon as its own Vulkan draw (batching is on by default) |
+| `VKSKELETON_SHADER_SPEC=0` | use one fragment shader variant with both lightmap sampling and alpha test enabled (specialization is on by default) |
 | `VKSKELETON_DEBUG=1` | extra one-shot logging of GL state events |
 
 Logs: `/tmp/vkplay.log.<pid>` (renderer) and `/tmp/vk-play-stdout.log` (game).
@@ -105,9 +127,9 @@ gets in the way).
 - Not emulated: fog, rendering into framebuffer objects, display lists, mipmaps,
   full `GL_COMBINE` semantics, and GL state combinations the engine was not seen
   to use.
-- Models are skinned and lit on the GPU when they pass the fast-path checks;
-  chrome, additive or masked textures, render effects and models with separate
-  texture files still go through the engine.
+- Models are skinned and lit on the GPU by default, including chrome, glow-shell,
+  masked/additive textures and `T.mdl` texture headers. Unusual models or state
+  combinations still fall back to the engine path.
 
 ## How it works / development notes
 

@@ -29,6 +29,8 @@ OP_TYPE_FUNCTION = 33
 OP_TYPE_POINTER = 32
 OP_CONSTANT = 43
 OP_CONSTANT_FALSE = 42
+OP_SPEC_CONSTANT_TRUE = 48
+OP_SPEC_CONSTANT_FALSE = 49
 OP_VARIABLE = 59
 OP_FUNCTION = 54
 OP_LABEL = 248
@@ -49,7 +51,9 @@ OP_COMPOSITE_EXTRACT = 81
 OP_RETURN = 253
 OP_FUNCTION_END = 56
 OP_DECORATE = 71
+DEC_SPEC_ID = 1
 OP_SELECTION_MERGE = 247
+OP_PHI = 245
 OP_BRANCH = 249
 OP_BRANCH_CONDITIONAL = 250
 OP_KILL = 252
@@ -271,10 +275,17 @@ def fragment_module():
     tex = ids.take()
     tex2 = ids.take()
     in_uv2 = ids.take()
+    spec_tex2 = ids.take()
+    spec_alpha = ids.take()
     fn_main = ids.take()
     label = ids.take()
+    sample_label = ids.take()
+    no_tex_label = ids.take()
+    tex_merge_label = ids.take()
+    alpha_label = ids.take()
+    alpha_end_label = ids.take()
     kill_label = ids.take()
-    end_label = ids.take()
+    store_label = ids.take()
 
     const0 = ids.take()
     const_half = ids.take()
@@ -290,6 +301,7 @@ def fragment_module():
     uv2_val = ids.take()
     sampled2_val = ids.take()
     tex2_val = ids.take()
+    texmul_val = ids.take()
     mod_val = ids.take()
     final_val = ids.take()
     ref_val = ids.take()
@@ -315,9 +327,13 @@ def fragment_module():
     m.inst(OP_DECORATE, tex2, DEC_BINDING, 0)
     m.inst(OP_DECORATE, tex2, DEC_DESCRIPTOR_SET, 1)
     m.inst(OP_DECORATE, in_uv2, DEC_LOCATION, 3)
+    m.inst(OP_DECORATE, spec_tex2, DEC_SPEC_ID, 0)
+    m.inst(OP_DECORATE, spec_alpha, DEC_SPEC_ID, 1)
 
     m.inst(OP_TYPE_VOID, void)
     m.inst(OP_TYPE_BOOL, boolean)
+    m.inst(OP_SPEC_CONSTANT_TRUE, boolean, spec_tex2)
+    m.inst(OP_SPEC_CONSTANT_FALSE, boolean, spec_alpha)
     m.inst(OP_TYPE_FLOAT, flt, 32)
     m.inst(OP_TYPE_VECTOR, vec2, flt, 2)
     m.inst(OP_TYPE_VECTOR, vec4, flt, 4)
@@ -353,16 +369,34 @@ def fragment_module():
     m.inst(OP_LOAD, sampled_image, sampled_val, tex)
     m.inst(OP_IMAGE_SAMPLE_IMPLICIT_LOD, vec4, tex_val, sampled_val, uv_val)
     m.inst(OP_FMUL, vec4, mod_val, color_val, tex_val)
-    # Texture unit 1 (lightmap).  When the unit is disabled the C side binds
-    # the 1x1 white texture, so this multiply is a no-op.
+
+    # Texture unit 1 (lightmap).  The specialization constant removes both the
+    # descriptor load and the sample for draws without a lightmap; previously
+    # the C side bound a 1x1 white texture and paid for a no-op multiply.
+    m.inst(OP_SELECTION_MERGE, tex_merge_label, 0)
+    m.inst(OP_BRANCH_CONDITIONAL, spec_tex2, sample_label, no_tex_label)
+    m.inst(OP_LABEL, sample_label)
     m.inst(OP_LOAD, vec2, uv2_val, in_uv2)
     m.inst(OP_LOAD, sampled_image, sampled2_val, tex2)
     m.inst(OP_IMAGE_SAMPLE_IMPLICIT_LOD, vec4, tex2_val, sampled2_val, uv2_val)
-    m.inst(OP_FMUL, vec4, final_val, mod_val, tex2_val)
+    m.inst(OP_FMUL, vec4, texmul_val, mod_val, tex2_val)
+    m.inst(OP_BRANCH, tex_merge_label)
+    m.inst(OP_LABEL, no_tex_label)
+    m.inst(OP_BRANCH, tex_merge_label)
+    m.inst(OP_LABEL, tex_merge_label)
+    m.inst(OP_PHI, vec4, final_val,
+           texmul_val, sample_label, mod_val, no_tex_label)
 
     m.inst(OP_COMPOSITE_EXTRACT, flt, ref_val, params_val, 0)
     m.inst(OP_COMPOSITE_EXTRACT, flt, func_val, params_val, 1)
     m.inst(OP_COMPOSITE_EXTRACT, flt, alpha_val, final_val, 3)
+
+    # Alpha test is specialized away for the common opaque path.  Skinned
+    # models keep it enabled: their texture flags can turn masking on even
+    # when the engine's GL alpha-test state is off.
+    m.inst(OP_SELECTION_MERGE, store_label, 0)
+    m.inst(OP_BRANCH_CONDITIONAL, spec_alpha, alpha_label, store_label)
+    m.inst(OP_LABEL, alpha_label)
 
     # Build one boolean: true means this fragment fails GL_ALPHA_TEST.
     # The function code is passed as a float from vkskeleton.c.
@@ -392,11 +426,14 @@ def fragment_module():
         m.inst(OP_LOGICAL_OR, boolean, combined, kill_val, term)
         kill_val = combined
 
-    m.inst(OP_SELECTION_MERGE, end_label, 0)
-    m.inst(OP_BRANCH_CONDITIONAL, kill_val, kill_label, end_label)
+    m.inst(OP_SELECTION_MERGE, alpha_end_label, 0)
+    m.inst(OP_BRANCH_CONDITIONAL, kill_val, kill_label, alpha_end_label)
     m.inst(OP_LABEL, kill_label)
     m.inst(OP_KILL)
-    m.inst(OP_LABEL, end_label)
+    m.inst(OP_LABEL, alpha_end_label)
+    m.inst(OP_BRANCH, store_label)
+
+    m.inst(OP_LABEL, store_label)
     m.inst(OP_STORE, out_color, final_val)
     m.inst(OP_RETURN)
     m.inst(OP_FUNCTION_END)
@@ -420,7 +457,8 @@ DEC_ARRAY_STRIDE = 6
 SC_UNIFORM = 2
 
 SKIN_BONE_BASE = 4      # vec4 index of bone 0 in the per-draw block
-SKIN_DRAW_VEC4 = 4 + 128 * 4
+SKIN_BONE_STRIDE = 6    # rows 0-2, lightvec, chromeright, chromeup
+SKIN_DRAW_VEC4 = 4 + 128 * SKIN_BONE_STRIDE
 LIGHT_SLOTS = 1025      # must match vkskeleton.c
 FULLBRIGHT_SLOT = LIGHT_SLOTS - 1
 
@@ -430,11 +468,13 @@ def skin_vertex_module():
 
     Same outputs as vertex_module (the fragment shader is shared).  Per
     vertex: model-space position, uv, model-space normal, and
-    (bone, normal bone, flags) with flags 0 smooth / 1 flatshade /
-    2 fullbright.  Per draw (set 2, binding 0, dynamic UBO, vec4 d[]):
-      d[0] = ambient, shadelight, lambert      d[1] = light colour rgb, alpha
-      d[2] = alpha_ref, alpha_func             d[4+4i..] = bone i rows 0-2
-      (3x4 bone->world) and row 3 = light vector in bone i's space.
+    (bone, normal bone, flags, pad) with flags 0 smooth / 1 flatshade /
+    2 fullbright, and pad bit 0 = masked (alpha test > 0.5), bit 1 = chrome.
+    Per draw (set 2, binding 0, dynamic UBO, vec4 d[]):
+      d[0] = ambient, shadelight, lambert, unlit   d[1] = light colour rgb, alpha
+      d[2] = alpha_ref, alpha_func                 d[4+6i..] = bone i rows 0-2
+      (3x4 bone->world), row 3 = light vector, row 4 = chrome right,
+      row 5 = chrome up in bone i's space.
     Binding 1: the engine's light value per (int)(illum*4) slot, packed
     4 per vec4.  Equivalent C: studio_draw_fast().
     """
@@ -461,9 +501,11 @@ def skin_vertex_module():
         if key not in C:
             C[key] = ids.take()
         return C[key]
-    for v in (0.0, 1.0, 0.8, 255.0, 4.0, 2.0):
+    for v in (0.0, 0.5, 1.0, 0.8, 255.0, 4.0, 2.0, 3.0, float(GL_GREATER)):
         cf(v)
-    for v in (0, 1, 2, 3, 4, SKIN_BONE_BASE, SKIN_BONE_BASE + 3, FULLBRIGHT_SLOT):
+    for v in (0, 1, 2, 3, 4, SKIN_BONE_BASE, SKIN_BONE_BASE + 3,
+              SKIN_BONE_BASE + 4, SKIN_BONE_BASE + 5, SKIN_BONE_STRIDE,
+              FULLBRIGHT_SLOT):
         ci(v)
     for v in (1, SKIN_DRAW_VEC4, (LIGHT_SLOTS + 3) // 4):
         cu(v)
@@ -489,12 +531,19 @@ def skin_vertex_module():
     def sel(cond, a, b, t=f):
         return op(OP_SELECT, t, cond, a, b)
 
-    pos = op(OP_LOAD, T["vec3"], V["in_pos"])
+    pos0 = op(OP_LOAD, T["vec3"], V["in_pos"])
+    nrm = op(OP_LOAD, T["vec3"], V["in_nrm"])
+    h2 = ld_d(ci(2))
+    sh = ex(h2, 2)
+    pos = op(OP_COMPOSITE_CONSTRUCT, T["vec3"],
+             op(OP_FADD, f, ex(pos0, 0), op(OP_FMUL, f, ex(nrm, 0), sh)),
+             op(OP_FADD, f, ex(pos0, 1), op(OP_FMUL, f, ex(nrm, 1), sh)),
+             op(OP_FADD, f, ex(pos0, 2), op(OP_FMUL, f, ex(nrm, 2), sh)))
     p4 = op(OP_COMPOSITE_CONSTRUCT, v4, ex(pos, 0), ex(pos, 1), ex(pos, 2), cf(1.0))
     exv = op(OP_LOAD, v4, V["in_ex"])
     bone = op(OP_CONVERT_F_TO_S, i32, ex(exv, 0))
-    b4 = op(OP_IMUL, i32, bone, ci(4))
-    r0i = op(OP_IADD, i32, b4, ci(SKIN_BONE_BASE))
+    b6 = op(OP_IMUL, i32, bone, ci(SKIN_BONE_STRIDE))
+    r0i = op(OP_IADD, i32, b6, ci(SKIN_BONE_BASE))
     r1i = op(OP_IADD, i32, r0i, ci(1))
     r2i = op(OP_IADD, i32, r0i, ci(2))
     wx = op(OP_DOT, f, ld_d(r0i), p4)
@@ -511,10 +560,9 @@ def skin_vertex_module():
 
     # lighting (GoldSrc StudioLighting)
     nbone = op(OP_CONVERT_F_TO_S, i32, ex(exv, 1))
-    nb4 = op(OP_IMUL, i32, nbone, ci(4))
-    lvi = op(OP_IADD, i32, nb4, ci(SKIN_BONE_BASE + 3))
+    nb6 = op(OP_IMUL, i32, nbone, ci(SKIN_BONE_STRIDE))
+    lvi = op(OP_IADD, i32, nb6, ci(SKIN_BONE_BASE + 3))
     lvec = ld_d(lvi)
-    nrm = op(OP_LOAD, T["vec3"], V["in_nrm"])
     n4 = op(OP_COMPOSITE_CONSTRUCT, v4, ex(nrm, 0), ex(nrm, 1), ex(nrm, 2), cf(0.0))
     h0 = ld_d(ci(0))
     amb, shade, lam = ex(h0, 0), ex(h0, 1), ex(h0, 2)
@@ -536,14 +584,33 @@ def skin_vertex_module():
     li = op(OP_SHIFT_RIGHT_ARITHMETIC, i32, slot, ci(2))
     lk = op(OP_BITWISE_AND, i32, slot, ci(3))
     lptr = op(OP_ACCESS_CHAIN, T["ptr_u_vec4"], V["ubo_l"], ci(0), li)
-    lv = op(OP_VECTOR_EXTRACT_DYNAMIC, f, op(OP_LOAD, v4, lptr), lk)
+    lv0 = op(OP_VECTOR_EXTRACT_DYNAMIC, f, op(OP_LOAD, v4, lptr), lk)
+    unlit = op(OP_FORD_GREATER_THAN, T["boolean"], ex(h0, 3), cf(0.5))
+    lv = sel(unlit, cf(1.0), lv0)
     h1 = ld_d(ci(1))
     col = op(OP_COMPOSITE_CONSTRUCT, v4, op(OP_FMUL, f, ex(h1, 0), lv),
              op(OP_FMUL, f, ex(h1, 1), lv), op(OP_FMUL, f, ex(h1, 2), lv), ex(h1, 3))
     st(V["v_color"], col)
-    h2 = ld_d(ci(2))
-    st(V["v_params"], op(OP_COMPOSITE_CONSTRUCT, T["vec2"], ex(h2, 0), ex(h2, 1)))
-    st(V["v_uv"], op(OP_LOAD, T["vec2"], V["in_uv"]))
+    pad = ex(exv, 3)
+    is_masked = op(OP_LOGICAL_OR, T["boolean"],
+                   op(OP_FORD_EQUAL, T["boolean"], pad, cf(1.0)),
+                   op(OP_FORD_EQUAL, T["boolean"], pad, cf(3.0)))
+    aref = sel(is_masked, cf(0.5), ex(h2, 0))
+    afunc = sel(is_masked, cf(float(GL_GREATER)), ex(h2, 1))
+    st(V["v_params"], op(OP_COMPOSITE_CONSTRUCT, T["vec2"], aref, afunc))
+    is_chrome = op(OP_LOGICAL_OR, T["boolean"],
+                   op(OP_FORD_GREATER_THAN_EQUAL, T["boolean"], pad, cf(2.0)),
+                   op(OP_FORD_GREATER_THAN, T["boolean"], ex(h2, 3), cf(0.5)))
+    cri = op(OP_IADD, i32, nb6, ci(SKIN_BONE_BASE + 4))
+    cui = op(OP_IADD, i32, nb6, ci(SKIN_BONE_BASE + 5))
+    cr = ld_d(cri)
+    cu_vec = ld_d(cui)
+    cu_u = op(OP_FMUL, f, op(OP_FADD, f, op(OP_DOT, f, n4, cr), cf(1.0)), cf(0.5))
+    cu_v = op(OP_FMUL, f, op(OP_FADD, f, op(OP_DOT, f, n4, cu_vec), cf(1.0)), cf(0.5))
+    raw_uv = op(OP_LOAD, T["vec2"], V["in_uv"])
+    out_u = sel(is_chrome, cu_u, ex(raw_uv, 0))
+    out_v = sel(is_chrome, cu_v, ex(raw_uv, 1))
+    st(V["v_uv"], op(OP_COMPOSITE_CONSTRUCT, T["vec2"], out_u, out_v))
     st(V["v_uv2"], op(OP_COMPOSITE_CONSTRUCT, T["vec2"], cf(0.0), cf(0.0)))
 
     m = Module(ids.next)

@@ -401,7 +401,7 @@ How MetaRenderer gets its speed:
 3. **Models skinned on the GPU.** `gl_studio.cpp` + `studio_shader.vert.glsl`: static per-model vertex buffers with a packed bone index per vertex; bone matrices (`StudioUBO.bonematrix[]`, with a bone cache keyed by model/sequence/frame) are uploaded per entity and the vertex shader transforms.
 4. **Batched HUD/2D** drawing and parallel shader prewarming (not relevant to Vulkan with prebuilt SPIR-V).
 
-Items 2 and 3 need access to engine data structures (BSP surfaces, studio headers, bone transforms). An interposer only sees the GL call stream, so they are out of reach without hooking `hw.so` internals. What does transfer, ordered by expected gain for `vkskeleton.so`:
+Items 2 and 3 need access to engine data structures (BSP surfaces, studio headers, bone transforms). An interposer only sees the GL call stream, so the full versions are out of reach without hooking `hw.so` internals. What does transfer, ordered by expected gain for `vkskeleton.so` (world draw batching was added later from the GL stream; see below):
 
 1. **Stop rendering every frame twice.** All draw wrappers (`glBegin`/`glVertex*`/`glEnd`/`glDrawArrays`, …) still forward to real OpenGL, so the GPU renders the full GL frame *and* the Vulkan frame; only the GL swap is skipped. Skipping the real GL draw calls while Vulkan presents should be the biggest win. Risk: anything that reads GL results back (`glReadPixels` screenshots, FBO-based effects) breaks, so keep state calls forwarded and gate it behind an env var first.
 2. **Frames in flight + ring-buffered vertices** (MetaRenderer item 1). `end_frame_present()` waits on `render_fence` right after every submit, fully serialising CPU and GPU, and one vertex buffer is reused each frame. Use 2–3 frames, each with its own command buffer, fence, acquire/render semaphores and vertex-buffer region; wait only on the fence of the frame being reused.
@@ -439,7 +439,7 @@ Built; not yet measured in-game.
 
 ### Vertex transform and clipping on the GPU
 
-The CPU no longer transforms or clips vertices. Each draw (`glEnd` / `glDrawArrays`) computes `Fix · Projection · ModelView` once, where `Fix` folds in the GL→Vulkan conversion: `y' = −y`, `z' = n·w + (f−n)·(z+w)/2` (GL clip z ∈ [−w, w] → `glDepthRange` [n, f] inside Vulkan's [0, w]). The matrix goes into a per-frame table (`frame_mats[]`, de-duplicated against the previous draw, since world and studio models share one matrix in GoldSrc), batches split on it, and recording issues `vkCmdPushConstants` (64 bytes, vertex stage) only when it changes. The vertex shader (`gen_shaders.py`, push-constant block with a column-major `mat4`, validated with `spirv-val`) computes `gl_Position = mvp · vec4(pos, 1)`; the GPU's clipper replaces the CPU Sutherland–Hodgman code (kept, marked unused). `vk_vertex_t` is now 52 bytes with an untransformed `vec3` position.
+The CPU no longer transforms or clips vertices. Each draw (`glEnd` / `glDrawArrays`) computes `Fix · Projection · ModelView` once, where `Fix` folds in the GL→Vulkan conversion: `y' = −y`, `z' = n·w + (f−n)·(z+w)/2` (GL clip z ∈ [−w, w] → `glDepthRange` [n, f] inside Vulkan's [0, w]). The matrix goes into a per-frame table (`frame_mats[]`, now de-duplicated by an exact-match hash across the whole frame), batches split on it, and recording issues `vkCmdPushConstants` (80 bytes with the clip plane, vertex stage) only when it changes. The vertex shader (`gen_shaders.py`, push-constant block with a column-major `mat4`, validated with `spirv-val`) computes `gl_Position = mvp · vec4(pos, 1)`; the GPU's clipper replaces the CPU Sutherland–Hodgman code (kept, marked unused). `vk_vertex_t` is now 52 bytes with an untransformed `vec3` position.
 
 Offline checks: layout `_Static_assert`ed (pos@0, uv@12, colour@20, alpha-test@36, uv2@44); the folded matrix matches the old CPU path to 3e-7 relative error over 100,000 random matrices/vertices/depth ranges. Known difference: with a compressed `glDepthRange` (viewmodel), geometry GL would clip at its near/far planes but that still lands inside Vulkan's [0, w] is no longer clipped. Built; not yet run in-game.
 
@@ -501,6 +501,66 @@ From the profile after the GPU-transform work (renderer ≈22% of the game threa
 5. **Build:** `-O3` (PIC kept: `-fno-pic` would add text relocations).
 
 All five built; not yet run in-game.
+
+### World polygon batching (wpolys)
+
+A full MetaRenderer-style static BSP VBO still needs engine internals, but the
+interposer can get most of the draw-call win from the GL stream alone. Opaque
+`GL_POLYGON` brushes are staged into per-texture/state buckets for a run of
+consecutive world draws, then flushed as one indexed Vulkan draw per bucket
+instead of one per face. The engine still submits the same vertices; only the
+Vulkan command list changes.
+
+- Key: texture slots (plus texture generations), matrix index, pipeline key,
+  stencil reference and depth bias. Identical matrices anywhere in the frame
+  now reuse one `frame_mats[]` entry via a per-frame hash instead of only
+  matching the previous draw.
+- Safety: only depth-writing, opaque, unstencilled, unclipped, non-offset
+  polygons are reordered. Blended/stencil/clip-plane/offset/color-masked or
+  depth-disabled draws keep exact GL order. Staged runs flush before any clear,
+  `glCopyTex*`, FBO switch, studio-model draw, laser draw or frame submit, so
+  mirrors and HUD ordering are unchanged.
+- Replay tracks the last bound pipeline and descriptor pair and skips redundant
+  binds; in-game logs report the reduction every 900 frames.
+
+Measured on `hl_t00` (80 s smoke run after this change): roughly 300k–600k
+`GL_POLYGON` submissions per 900 frames became 20k–62k Vulkan draws (7–15×
+fewer, ~15–39 triangles per draw). Studio models stayed on the GPU path, and
+there were no overflow, validation or Vulkan error lines.
+
+FPS A/B on `sc_castlerat_v1` used four 70 s runs in alternating order
+(`VKSKELETON_WORLD_BATCH=1`, `=0`, `=0`, `=1`), same map and default launch.
+Draw reduction was stable: 24,853,749 GL polygon submissions became 4,612,103
+Vulkan draws (5.39× fewer, ~15.6 triangles/draw). Excluding the startup sample,
+pooled renderer frame time was 5.59 ms (~179 fps) batched vs 6.64 ms (~151 fps)
+unbatched; median was 6.31 ms (~159 fps) vs 6.48 ms (~154 fps). The mean delta is
+~19%, but the median delta is only ~3%: the map has moving monsters and the
+engine caps frames, so scene variance and the cap dominate individual samples.
+`VKSKELETON_WORLD_BATCH=0` restores the old one-draw-per-brush behaviour for
+comparison.
+
+### Fragment specialization for world passes
+
+The fragment shader used two texture samples (surface + lightmap) and the full
+GL_ALPHA_TEST comparison chain for every draw, even when the draw had no
+lightmap or no alpha test. The generator now emits two SPIR-V specialization
+constants: `spec_tex2` skips the descriptor load, `OpImageSampleImplicitLod`
+and multiply for unlightmapped draws, and `spec_alpha` skips the comparison
+chain for draws with no alpha test. Skinned meshes always keep `spec_alpha`
+on because their texture flags can enable masking independently of the GL
+state. The pipeline key carries the two new bits only when specialization is
+enabled; `VKSKELETON_SHADER_SPEC=0` keeps the original unconditional shader
+and pipeline set for A/B comparison.
+
+On `sc_castlerat_v1` this did **not** produce a reliable FPS change: matching
+static scenes had 116,100 Vulkan draws / 1,338,300 triangles with
+specialization and 115,200 / 1,334,700 without it, and the last six 900-frame
+samples averaged 3.98 ms (~251 fps) vs 4.01 ms (~249 fps). Other runs varied
+far more with the rats/camera state. It is kept on by default because it
+removes fragment work without changing draw order,
+but on this machine/GPU the frame time is not fragment-bound. The next real
+jump would be a cross-frame BSP surface cache, which needs engine-internal
+surface data rather than just the GL stream.
 
 ### Crash on resolution / fullscreen change
 

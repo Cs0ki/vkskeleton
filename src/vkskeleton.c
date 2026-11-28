@@ -207,7 +207,7 @@ typedef struct {
 #define SKIN_MAX_VERTICES (1u << 20)              /* 48 MiB */
 #define SKIN_MAX_INDICES (3u << 20)               /* 12 MiB */
 #define SKIN_UBO_SLOT_BYTES (4u << 20)
-#define SKIN_DRAW_BYTES ((4 + 128 * 4) * 16)      /* gen_shaders.py SKIN_DRAW_VEC4 */
+#define SKIN_DRAW_BYTES ((4 + 128 * 6) * 16)      /* gen_shaders.py SKIN_DRAW_VEC4 */
 #define SKIN_LUT_BYTES (((1025 + 3) / 4) * 16)    /* LIGHT_SLOTS, 4 per vec4 */
 #define PKEY_SKIN (1u << 23)                      /* pipeline: skinned vertex shader */
 static VkBuffer skin_vb, skin_ib, skin_ubo;
@@ -329,6 +329,7 @@ typedef struct {
     int valid;
     uint32_t last_used_serial; /* frame serial that last sampled it */
     uint8_t copy_target;       /* debug: receives glCopyTexSubImage2D */
+    uint32_t generation;       /* incremented when the GL id is deleted */
 } vk_texture_t;
 
 /* Per-frame vertex budget.  Model-heavy views (crimecity2: ~49k model
@@ -369,6 +370,28 @@ typedef struct {
     float bias_s, bias_c;   /* depth bias slope/constant (dynamic state) */
     uint32_t skin_ubo;      /* PKEY_SKIN: this draw's offset in skin_ubo */
 } frame_batch_t;
+
+/* Opaque world brushes (GL_POLYGON) are collected per texture/state bucket
+ * for the whole world pass, then flushed as one Vulkan draw per bucket.  This
+ * is the interposer's equivalent of a static world VBO: the engine still
+ * issues the same GL calls, but command recording and binds scale with the
+ * number of texture chains rather than with the number of faces. */
+#define MAX_WORLD_BUCKETS 4096
+#define WORLD_BUCKET_HASH_SIZE 8192
+typedef struct {
+    uint32_t key_hash;
+    uint32_t next;              /* hash chain, stored as index + 1 */
+    uint32_t first, count;      /* index range after flush */
+    uint32_t tex, tex2;         /* resolved texture slots at flush time */
+    uint32_t gen0, gen1;        /* GL texture generations in the key */
+    uint32_t mat, pkey, sref;
+    float bias_s, bias_c;
+} world_bucket_t;
+typedef struct {
+    uint32_t bucket;
+    uint32_t a, b, c;           /* absolute frame vertex indices */
+} world_tri_t;
+
 #define MAX_FRAME_MATS 65536
 /* Per draw: [0-15] final mvp, [16-19] clip plane (both pushed to the
  * shader), [20-35] GL projection, [36-51] modelview, [52-53] depth-range
@@ -378,12 +401,33 @@ static float frame_mats_store[FRAMES_IN_FLIGHT][MAX_FRAME_MATS][MAT_FLOATS];
 static float (*frame_mats)[MAT_FLOATS] = frame_mats_store[0];
 static uint32_t frame_mat_count;
 static uint32_t cur_draw_mat;
+/* Exact-match matrix hash: world/modelentity draws alternate modelview
+ * matrices, and the old "reuse the previous matrix" rule split batches. */
+#define MAT_HASH_SIZE 131072
+static uint32_t mat_hash_head_store[FRAMES_IN_FLIGHT][MAT_HASH_SIZE];
+static uint32_t mat_hash_next_store[FRAMES_IN_FLIGHT][MAX_FRAME_MATS];
+static uint32_t *mat_hash_head = mat_hash_head_store[0];
+static uint32_t *mat_hash_next = mat_hash_next_store[0];
 #define MAX_FRAME_BATCHES 65536
 static frame_batch_t frame_batches_store[FRAMES_IN_FLIGHT][MAX_FRAME_BATCHES];
 static frame_batch_t *frame_batches = frame_batches_store[0];
 static uint32_t frame_batch_count;
 static size_t frame_vertex_count;
+
+static world_bucket_t world_buckets[MAX_WORLD_BUCKETS];
+static uint32_t world_bucket_heads[WORLD_BUCKET_HASH_SIZE];
+static uint32_t world_bucket_count;
+static uint32_t world_bucket_cursor[MAX_WORLD_BUCKETS];
+static world_tri_t world_tris[FRAME_MAX_INDICES / 3];
+static size_t world_tri_count;
+static unsigned world_staged_batches;
+static unsigned world_staged_tris;
+static unsigned world_staged_draws;
+static int world_batch_enabled = 1;
+static int shader_spec_enabled = 1;
+
 static vk_texture_t vk_textures[MAX_VK_TEXTURES];
+static uint32_t texture_generation_counter;
 static int free_texture_slots[MAX_VK_TEXTURES];
 static int free_texture_slot_count;
 static int vk_texture_count = 1; /* slot 0 is the default white texture */
@@ -1175,6 +1219,7 @@ static void destroy_texture_image(vk_texture_t *tex)
         tex->memory = VK_NULL_HANDLE;
     }
     tex->valid = 0;
+    tex->generation = ++texture_generation_counter;
 }
 
 static vk_texture_t *get_texture_slot(GLuint gl_id, int create)
@@ -1198,6 +1243,7 @@ static vk_texture_t *get_texture_slot(GLuint gl_id, int create)
         keep = vk_textures[i].desc_set; /* pool sets are never freed */
         memset(&vk_textures[i], 0, sizeof(vk_textures[i]));
         vk_textures[i].desc_set = keep;
+        vk_textures[i].generation = ++texture_generation_counter;
         vk_textures[i].gl_id = gl_id;
         if (gl_id < TEXTURE_GL_ID_MAX)
             texture_slot_by_gl[gl_id] = i + 1;
@@ -1217,6 +1263,7 @@ static vk_texture_t *get_texture_slot(GLuint gl_id, int create)
 
     i = vk_texture_count++;
     memset(&vk_textures[i], 0, sizeof(vk_textures[i]));
+    vk_textures[i].generation = ++texture_generation_counter;
     vk_textures[i].gl_id = gl_id;
     if (gl_id < TEXTURE_GL_ID_MAX)
         texture_slot_by_gl[gl_id] = i + 1;
@@ -2743,7 +2790,8 @@ static int begin_frame(void)
 /* ---------- pipelines keyed by full fixed-function state ----------
  * bits 0-1 blend mode | 2 depth test | 3 depth write | 4 colour write |
  * 5 stencil test | 6-8 stencil compare | 9-11 sfail | 12-14 zfail |
- * 15-17 zpass | 18-20 depth compare | 21 depth bias (glPolygonOffset).
+ * 15-17 zpass | 18-20 depth compare | 21 depth bias (glPolygonOffset) |
+ * 22 HUD alpha target | 23 skinned | 24 lightmap sample | 25 alpha test.
  * GL compare enums 0x200..0x207 map
  * 1:1 onto VkCompareOp 0..7.  Created on first use and cached. */
 static uint32_t gl_stencil_op_to_vk(GLenum op)
@@ -2761,6 +2809,11 @@ static uint32_t gl_stencil_op_to_vk(GLenum op)
 }
 
 #define PKEY_HUD_ALPHA (1u << 22) /* HUD target alpha, see create_pipeline_for_key */
+/* Fragment shader specialization: skip the lightmap sample and/or the alpha
+ * test.  Skinned meshes always keep alpha testing (texture flags can enable
+ * masking independently of the engine's GL state). */
+#define PKEY_TEX2 (1u << 24)
+#define PKEY_ALPHA_TEST (1u << 25)
 static uint32_t pipeline_key(int blend)
 {
     uint32_t k = (uint32_t)blend & 3u;
@@ -2812,7 +2865,23 @@ static VkPipeline create_pipeline_for_key(uint32_t k)
     VkStencilOpState so = {0};
     VkPipeline pipe = VK_NULL_HANDLE;
     uint32_t blend = k & 3u;
+    VkSpecializationMapEntry spec_entries[2] = {
+        {0, 0, sizeof(uint32_t)}, {1, sizeof(uint32_t), sizeof(uint32_t)}};
+    uint32_t spec_data[2];
+    VkSpecializationInfo spec_info = {0};
     VkResult r;
+
+    /* VKSKELETON_SHADER_SPEC=0 keeps the old unconditional two-sample/alpha
+     * shader even though the pipeline key no longer carries the two bits. */
+    spec_data[0] = !shader_spec_enabled || (k & PKEY_TEX2) ? 1u : 0u;
+    spec_data[1] = !shader_spec_enabled || (k & PKEY_SKIN) ||
+                   (k & PKEY_ALPHA_TEST)
+                       ? 1u
+                       : 0u;
+    spec_info.mapEntryCount = 2;
+    spec_info.pMapEntries = spec_entries;
+    spec_info.dataSize = sizeof(spec_data);
+    spec_info.pData = spec_data;
 
     memset(stages, 0, sizeof(stages));
     memset(attrs, 0, sizeof(attrs));
@@ -2824,6 +2893,7 @@ static VkPipeline create_pipeline_for_key(uint32_t k)
     stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
     stages[1].module = frag_module;
     stages[1].pName = "main";
+    stages[1].pSpecializationInfo = &spec_info;
 
     binding.stride = sizeof(vk_vertex_t);
     binding.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
@@ -2946,7 +3016,7 @@ static VkPipeline create_pipeline_for_key(uint32_t k)
     return pipe;
 }
 
-#define MAX_PIPELINE_CACHE 512
+#define MAX_PIPELINE_CACHE 1024
 static struct { uint32_t key; VkPipeline pipe; } pipeline_cache[MAX_PIPELINE_CACHE];
 static int pipeline_cache_count;
 
@@ -3478,6 +3548,8 @@ static void replay_cmds(VkCommandBuffer cb)
         uint32_t last_mat = ~0u;
         uint32_t ci;
         int skin_bound = 0; /* skin_vb/ib bound instead of the frame's */
+        VkPipeline last_pipe = VK_NULL_HANDLE;
+        VkDescriptorSet last_set0 = VK_NULL_HANDLE, last_set1 = VK_NULL_HANDLE;
 
         for (ci = 0; ci < rec_cmd_count; ci++) {
             const frame_cmd_t *c = &rec_cmds[ci];
@@ -3520,6 +3592,8 @@ static void replay_cmds(VkCommandBuffer cb)
                                        VK_INDEX_TYPE_UINT32);
                 last_mat = ~0u;
                 skin_bound = 0;
+                last_pipe = VK_NULL_HANDLE;
+                last_set0 = last_set1 = VK_NULL_HANDLE;
                 continue;
             }
             {
@@ -3557,14 +3631,23 @@ static void replay_cmds(VkCommandBuffer cb)
                 pipe = get_pipeline(pkey);
                 if (!pipe)
                     continue;
-                p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+                if (pipe != last_pipe) {
+                    p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                        pipe);
+                    last_pipe = pipe;
+                }
                 if (b->pkey & (1u << 5))
                     p_vkCmdSetStencilReference(cb, VK_STENCIL_FACE_FRONT_AND_BACK,
                                                b->sref & 0xffu);
                 if (b->pkey & (1u << 21))
                     p_vkCmdSetDepthBias(cb, b->bias_c, 0.0f, b->bias_s);
-                p_vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                                          pipeline_layout, 0, 2, sets, 0, NULL);
+                if (sets[0] != last_set0 || sets[1] != last_set1) {
+                    p_vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                              pipeline_layout, 0, 2, sets, 0,
+                                              NULL);
+                    last_set0 = sets[0];
+                    last_set1 = sets[1];
+                }
                 if (b->pkey & PKEY_SKIN) {
                     uint32_t dyn[2];
                     if (!skin_bound) {
@@ -3688,6 +3771,9 @@ static int frame_slot_begin(void)
     frame_cmds = frame_cmds_store[cur_frame];
     frame_batches = frame_batches_store[cur_frame];
     frame_mats = frame_mats_store[cur_frame];
+    mat_hash_head = mat_hash_head_store[cur_frame];
+    mat_hash_next = mat_hash_next_store[cur_frame];
+    memset(mat_hash_head, 0, MAT_HASH_SIZE * sizeof(*mat_hash_head));
     frame_vertices = (vk_vertex_t *)((char *)vertex_map +
                                      (size_t)cur_frame * FRAME_VERTEX_BYTES);
     frame_indices = (uint32_t *)((char *)index_map +
@@ -3697,6 +3783,9 @@ static int frame_slot_begin(void)
     frame_batch_count = 0;
     frame_cmd_count = 0;
     frame_mat_count = 0;
+    world_bucket_count = 0;
+    world_tri_count = 0;
+    memset(world_bucket_heads, 0, sizeof(world_bucket_heads));
     frame_epoch++;
     skin_ubo_used = 0;
     skin_lut_done = 0;
@@ -3740,12 +3829,153 @@ static void batch_add_tri(const im_vertex_t *s)
     frame_index_count += 3;
 }
 
+static uint32_t hash_fnv32(const void *data, size_t n, uint32_t h)
+{
+    const unsigned char *p = (const unsigned char *)data;
+    size_t i;
+    for (i = 0; i < n; i++) {
+        h ^= p[i];
+        h *= 16777619u;
+    }
+    return h;
+}
+
+/* Find or create the bucket for one world texture/state chain.  Texture GL
+ * ids and generations are part of the key: two slots can be recycled for
+ * different textures between frames, while a texture's descriptor set can
+ * change without changing its GL id. */
+static uint32_t world_bucket_lookup(uint32_t tex, uint32_t tex2)
+{
+    struct {
+        uint32_t tex, tex2, gen0, gen1;
+        uint32_t mat, pkey, sref;
+        float bias_s, bias_c;
+    } key;
+    uint32_t h, idx, i;
+    world_bucket_t *b;
+
+    key.tex = tex;
+    key.tex2 = tex2;
+    key.gen0 = tex < (uint32_t)vk_texture_count ? vk_textures[tex].generation : 0;
+    key.gen1 = tex2 < (uint32_t)vk_texture_count ? vk_textures[tex2].generation : 0;
+    key.mat = cur_draw_mat;
+    key.pkey = cur_draw_pkey;
+    key.sref = cur_draw_sref;
+    key.bias_s = cur_draw_bias_s;
+    key.bias_c = cur_draw_bias_c;
+    h = hash_fnv32(&key, sizeof(key), 2166136261u);
+    idx = h & (WORLD_BUCKET_HASH_SIZE - 1);
+    for (i = world_bucket_heads[idx]; i; i = world_buckets[i - 1].next) {
+        b = &world_buckets[i - 1];
+        if (b->key_hash == h && b->tex == tex && b->tex2 == tex2 &&
+            b->gen0 == key.gen0 && b->gen1 == key.gen1 &&
+            b->mat == key.mat && b->pkey == key.pkey &&
+            b->sref == key.sref && b->bias_s == key.bias_s &&
+            b->bias_c == key.bias_c)
+            return i - 1;
+    }
+    if (world_bucket_count >= MAX_WORLD_BUCKETS)
+        return ~0u;
+    b = &world_buckets[world_bucket_count];
+    memset(b, 0, sizeof(*b));
+    b->key_hash = h;
+    b->tex = tex;
+    b->tex2 = tex2;
+    b->gen0 = key.gen0;
+    b->gen1 = key.gen1;
+    b->mat = key.mat;
+    b->pkey = key.pkey;
+    b->sref = key.sref;
+    b->bias_s = key.bias_s;
+    b->bias_c = key.bias_c;
+    b->next = world_bucket_heads[idx];
+    world_bucket_heads[idx] = world_bucket_count + 1;
+    world_staged_batches++;
+    return world_bucket_count++;
+}
+
+static void world_stage_tri(uint32_t bucket, size_t ia, size_t ib, size_t ic)
+{
+    world_tri_t *t;
+
+    if (bucket == ~0u || world_tri_count >= FRAME_MAX_INDICES / 3) {
+        note_frame_overflow();
+        return;
+    }
+    t = &world_tris[world_tri_count++];
+    t->bucket = bucket;
+    t->a = cur_draw_base + (uint32_t)ia;
+    t->b = cur_draw_base + (uint32_t)ib;
+    t->c = cur_draw_base + (uint32_t)ic;
+    world_buckets[bucket].count += 3;
+    world_staged_tris++;
+}
+
+/* Emit the staged world pass: one index range and one Vulkan draw per chain.
+ * Must run before any non-world draw, clear, copy or frame submit so replay
+ * order stays correct. */
+static void flush_world_batches(void)
+{
+    uint32_t i, total, next;
+    size_t t;
+
+    if (!world_tri_count)
+        return;
+    total = (uint32_t)world_tri_count * 3;
+    if ((size_t)frame_index_count + total > FRAME_MAX_INDICES ||
+        frame_batch_count + world_bucket_count > MAX_FRAME_BATCHES ||
+        frame_cmd_count + world_bucket_count > MAX_FRAME_CMDS) {
+        note_frame_overflow();
+        goto done;
+    }
+    next = (uint32_t)frame_index_count;
+    for (i = 0; i < world_bucket_count; i++) {
+        world_buckets[i].first = next;
+        world_bucket_cursor[i] = next;
+        next += world_buckets[i].count;
+    }
+    for (t = 0; t < world_tri_count; t++) {
+        const world_tri_t *tri = &world_tris[t];
+        uint32_t *dst = &frame_indices[world_bucket_cursor[tri->bucket]];
+        dst[0] = tri->a;
+        dst[1] = tri->b;
+        dst[2] = tri->c;
+        world_bucket_cursor[tri->bucket] += 3;
+    }
+    for (i = 0; i < world_bucket_count; i++) {
+        const world_bucket_t *b = &world_buckets[i];
+        frame_batch_t *fb = &frame_batches[frame_batch_count];
+
+        frame_cmds[frame_cmd_count].type = FCMD_DRAW;
+        frame_cmds[frame_cmd_count].a = frame_batch_count;
+        frame_cmd_count++;
+        memset(fb, 0, sizeof(*fb));
+        fb->first = b->first;
+        fb->count = b->count;
+        fb->tex = b->tex;
+        fb->tex2 = b->tex2;
+        fb->mat = b->mat;
+        fb->pkey = b->pkey;
+        fb->sref = b->sref;
+        fb->bias_s = b->bias_s;
+        fb->bias_c = b->bias_c;
+        frame_batch_count++;
+    }
+    frame_index_count += total;
+done:
+    world_tri_count = 0;
+    world_bucket_count = 0;
+    memset(world_bucket_heads, 0, sizeof(world_bucket_heads));
+}
+
+static int world_polygon_stageable(void);
+
 /* GL clip space -> Vulkan clip space, folded into the draw's matrix:
  *   y' = -y                      (GL origin bottom-left, Vulkan top-left)
  *   z' = n*w + (f-n)*(z+w)/2     (GL clip z in [-w,w] -> glDepthRange [n,f],
  *                                 inside Vulkan's [0,w])
- * Returns the matrix index for this draw, reusing the previous one when
- * unchanged (world and studio models share one matrix in GoldSrc). */
+ * Returns a per-frame matrix index, reusing any identical matrix already
+ * recorded this frame. */
 /* GL clip space -> Vulkan: flip Y, apply glDepthRange (z' = a*z + b*w). */
 static void fix_clip(const float *m, float a, float b, float *o)
 {
@@ -3785,13 +4015,21 @@ static uint32_t frame_matrix_for_draw(void)
         o[16] = o[17] = o[18] = 0.0f;
         o[19] = 1.0f; /* distance 1 for every vertex: nothing clipped */
     }
-    if (frame_mat_count &&
-        !memcmp(frame_mats[frame_mat_count - 1], o, sizeof(o)))
-        return frame_mat_count - 1;
-    if (frame_mat_count >= MAX_FRAME_MATS)
-        return ~0u;
-    memcpy(frame_mats[frame_mat_count], o, sizeof(o));
-    return frame_mat_count++;
+    {
+        uint32_t h = hash_fnv32(o, sizeof(o), 2166136261u);
+        uint32_t idx = h & (MAT_HASH_SIZE - 1);
+        uint32_t i;
+        for (i = mat_hash_head[idx]; i; i = mat_hash_next[i - 1]) {
+            if (!memcmp(frame_mats[i - 1], o, sizeof(o)))
+                return i - 1;
+        }
+        if (frame_mat_count >= MAX_FRAME_MATS)
+            return ~0u;
+        memcpy(frame_mats[frame_mat_count], o, sizeof(o));
+        mat_hash_next[frame_mat_count] = mat_hash_head[idx];
+        mat_hash_head[idx] = frame_mat_count + 1;
+        return frame_mat_count++;
+    }
 }
 
 /* im_vertex_t starts with exactly vk_vertex_t's fields, in the same order,
@@ -3828,12 +4066,28 @@ static void emit_tri(size_t ia, size_t ib, size_t ic)
 
 static int draw_matrix_ready(void);
 
+/* Everything except colour/texcoords is fixed between glBegin and glEnd (GL
+ * forbids state changes there), so it is resolved once per draw instead of
+ * per vertex. */
+static struct {
+    uint32_t tex, tex2;
+    float scale;
+    int replace;
+    uint8_t blend, depth;
+    float alpha_ref, alpha_func;
+} ds;
+
 static void append_geometry(void)
 {
     size_t i;
 
     if (!geometry_enabled)
         return;
+    /* Staged world polygons must flush before anything that changes draw
+     * order: an offscreen pass, another primitive type, or a non-opaque
+     * brush. */
+    if (current_framebuffer != 0 || !world_polygon_stageable())
+        flush_world_batches();
     if (current_framebuffer != 0) {
         return;
     }
@@ -3876,9 +4130,19 @@ static void append_geometry(void)
         }
         break;
     case GL_TRIANGLE_FAN:
-    case GL_POLYGON:
         for (i = 2; i < im_vertex_count; i++)
             emit_tri(0, i - 1, i);
+        break;
+    case GL_POLYGON:
+        if (world_polygon_stageable()) {
+            uint32_t bucket = world_bucket_lookup(ds.tex, ds.tex2);
+            for (i = 2; i < im_vertex_count; i++)
+                world_stage_tri(bucket, 0, i - 1, i);
+            world_staged_draws++;
+        } else {
+            for (i = 2; i < im_vertex_count; i++)
+                emit_tri(0, i - 1, i);
+        }
         break;
     case GL_QUADS:
         for (i = 0; i + 3 < im_vertex_count; i += 4) {
@@ -3937,17 +4201,6 @@ static int draw_matrix_ready(void)
     return 1;
 }
 
-/* Everything except colour/texcoords is fixed between glBegin and glEnd (GL
- * forbids state changes there), so it is resolved once per draw instead of
- * per vertex. */
-static struct {
-    uint32_t tex, tex2;
-    float scale;
-    int replace;
-    uint8_t blend, depth;
-    float alpha_ref, alpha_func;
-} ds;
-
 static void compute_draw_state(void)
 {
     static unsigned done_serial;
@@ -3979,6 +4232,12 @@ static void compute_draw_state(void)
     ds.depth = depth_test_enabled ? 1 : 0;
     alpha_params_for_state(&ds.alpha_ref, &ds.alpha_func);
     cur_draw_pkey = pipeline_key(ds.blend);
+    if (shader_spec_enabled) {
+        if (ds.tex2)
+            cur_draw_pkey |= PKEY_TEX2;
+        if (ds.alpha_ref >= 0.0f)
+            cur_draw_pkey |= PKEY_ALPHA_TEST;
+    }
     if (cur_draw_pkey & (1u << 21)) {
         cur_draw_bias_s = poly_offset_factor;
         cur_draw_bias_c = poly_offset_units;
@@ -3986,6 +4245,16 @@ static void compute_draw_state(void)
         cur_draw_bias_s = cur_draw_bias_c = 0.0f;
     }
     cur_draw_sref = stencil_test_enabled ? (uint32_t)st_ref : 0u;
+}
+
+/* Only depth-writing opaque brushes are reordered.  Blended, stencil,
+ * clipped, offset and depth-disabled polygons keep their exact GL order. */
+static int world_polygon_stageable(void)
+{
+    return world_batch_enabled && im_mode == GL_POLYGON &&
+           ds.blend == BLEND_OPAQUE && ds.depth && depth_write_enabled &&
+           !stencil_test_enabled && !color_mask_off && !clip0_enabled &&
+           !polygon_offset_enabled;
 }
 
 static void push_im_vertex(float x, float y, float z)
@@ -4138,7 +4407,12 @@ void glClear(GLbitfield mask)
         frame_has_clear = 1;
     }
     /* The render pass already clears at frame start; later clears (mirror
-     * views clear depth between passes) are replayed in order. */
+     * views clear depth between passes) are replayed in order.  Staged world
+     * polys must be emitted before such a clear even if no earlier command
+     * exists. */
+    if (geometry_enabled && ready && !swapchain_dead && current_framebuffer == 0 &&
+        frame_slot_ready && world_tri_count)
+        flush_world_batches();
     if (geometry_enabled && ready && !swapchain_dead && current_framebuffer == 0 &&
         frame_slot_ready && frame_cmd_count && frame_cmd_count < MAX_FRAME_CMDS &&
         (mask & (GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT |
@@ -5016,8 +5290,11 @@ void glBindFramebufferEXT(GLenum target, GLuint framebuffer)
     if (!real_gl_bind_framebuffer)
         real_gl_bind_framebuffer =
             (fn_gl_bind_framebuffer)next_symbol("glBindFramebufferEXT");
-    if (geometry_enabled)
+    if (geometry_enabled) {
+        if (current_framebuffer == 0 && framebuffer != 0)
+            flush_world_batches();
         current_framebuffer = framebuffer;
+    }
     dbg_event("glBindFramebufferEXT %u", (unsigned)framebuffer);
     if (real_gl_bind_framebuffer)
         real_gl_bind_framebuffer(target, framebuffer);
@@ -5058,8 +5335,11 @@ static fn_gl_bool1 real_gl_depth_mask;
  * pointer captured in substitute(). */
 static void vkdbg_glBindFramebuffer(GLenum target, GLuint fb)
 {
-    if (geometry_enabled)
+    if (geometry_enabled) {
+        if (current_framebuffer == 0 && fb != 0)
+            flush_world_batches();
         current_framebuffer = fb;
+    }
     dbg_event("glBindFramebuffer %u", (unsigned)fb);
     if (real_gl_bind_framebuffer_core)
         real_gl_bind_framebuffer_core(target, fb);
@@ -5126,6 +5406,7 @@ static int queue_framebuffer_copy(GLenum target, GLint level, GLint xoff,
     tex->copy_target = 1;
     dbg_event("copy OK tex=%u slot=%d %ux%u valid=%d", cur_texture,
               (int)(tex - vk_textures), tex->width, tex->height, tex->valid);
+    flush_world_batches();
     c = &frame_cmds[frame_cmd_count++];
     c->type = FCMD_COPY;
     c->a = (uint32_t)(tex - vk_textures);
@@ -5552,6 +5833,7 @@ static int submit_frame(void)
     } else {
         rec_has_upload = 0;
     }
+    flush_world_batches();
     append_laser();
     rec_slot = cur_frame;
     rec_cmds = frame_cmds;
@@ -5583,6 +5865,9 @@ static int submit_frame(void)
     frame_batch_count = 0;
     frame_cmd_count = 0;
     frame_mat_count = 0;
+    world_bucket_count = 0;
+    world_tri_count = 0;
+    memset(world_bucket_heads, 0, sizeof(world_bucket_heads));
     frame_epoch++;
     frame_vertex_count = 0;
     frame_index_count = 0;
@@ -5624,10 +5909,22 @@ void SDL_GL_SwapWindow(void *window)
                     logf_msg("vkskeleton: studio not eligible:%s\n", buf);
                 memset(sf_count, 0, sizeof(sf_count));
             }
+            if (world_staged_draws) {
+                logf_msg("vkskeleton: world: %u GL_POLYGON draws -> %u Vulkan "
+                         "draws (%u triangles, %.1f triangles/draw)\n",
+                         world_staged_draws, world_staged_batches,
+                         world_staged_tris,
+                         world_staged_batches
+                             ? (double)world_staged_tris / world_staged_batches
+                             : 0.0);
+            }
             frames = calls = 0;
             studio_fast_calls = 0;
             studio_gpu_calls = 0;
             studio_ns = 0;
+            world_staged_draws = 0;
+            world_staged_batches = 0;
+            world_staged_tris = 0;
             t_start = t;
         }
     }
@@ -5651,6 +5948,9 @@ void SDL_GL_SwapWindow(void *window)
     frame_batch_count = 0;
     frame_cmd_count = 0;
     frame_mat_count = 0;
+    world_bucket_count = 0;
+    world_tri_count = 0;
+    memset(world_bucket_heads, 0, sizeof(world_bucket_heads));
     frame_epoch++;
     frame_has_clear = 0;
 
@@ -5859,89 +6159,38 @@ static void vk_V_CalcRefdef(void *pparams)
 }
 
 
-/* ---------- studio model interface (stage 1: pass-through + logging) ----
+/* ---------- studio model interface ---------------------------------------
  * The engine hands client.so its studio function table (engine_studio_api_t,
- * layout from the reverse-engineered Sven Co-op 5.26 SDK, common/
- * r_studioint.h) through HUD_GetStudioModelInterface, which it looks up by
- * name.  We wrap a few entries before the client copies the table.  Indices
- * are slots of 4-byte function pointers (i386). */
+ * common/r_studioint.h in the Sven Co-op 5.26 SDK) through
+ * HUD_GetStudioModelInterface.  We wrap the model setup / draw entries so
+ * studio models are preloaded into the GPU skinning buffers as soon as their
+ * header is bound and always drawn directly through the studio hook. */
 #define STUDIO_INTERFACE_VERSION 1
-#define ESA_STUDIO_SETUP_MODEL 20
-#define ESA_STUDIO_DRAW_POINTS 25
-#define ESA_STUDIO_SET_HEADER 35
-#define ESA_NUM_ENTRIES 46
-#define STUDIO_NF_UV_COORDS 0x80000000u
-
-typedef int (*fn_hud_get_studio_iface)(int, void **, void **);
-typedef void (*fn_studio_void)(void);
-typedef void (*fn_studio_set_header)(void *);
-typedef void (*fn_studio_setup_model)(int, void **, void **);
-static fn_hud_get_studio_iface real_hud_get_studio_iface;
-static fn_studio_void real_studio_draw_points;
-static fn_studio_set_header real_studio_set_header;
-static fn_studio_setup_model real_studio_setup_model;
-static const unsigned char *studio_hdr;      /* current studiohdr_t */
-
-static void vk_StudioSetHeader(void *header)
-{
-    static const void *seen[24];
-    static int nseen;
-    int i;
-
-    studio_hdr = (const unsigned char *)header;
-    if (header && nseen < 24) {
-        for (i = 0; i < nseen && seen[i] != header; i++)
-            ;
-        if (i == nseen) {
-            /* studiohdr_t: name[64]@8, numbones@140, numtextures@180,
-             * textureindex@184, numbodyparts@204; mstudiotexture_t is 80
-             * bytes with flags@64 */
-            const unsigned char *h = studio_hdr;
-            int numbones, ntex, texidx, nbody, uv = 0, k;
-            memcpy(&numbones, h + 140, 4);
-            memcpy(&ntex, h + 180, 4);
-            memcpy(&texidx, h + 184, 4);
-            memcpy(&nbody, h + 204, 4);
-            for (k = 0; texidx > 0 && k < ntex && k < 64; k++) {
-                uint32_t fl;
-                memcpy(&fl, h + texidx + k * 80 + 64, 4);
-                if (fl & STUDIO_NF_UV_COORDS)
-                    uv++;
-            }
-            seen[nseen++] = header;
-            logf_msg("vkskeleton: studio model %.64s bones=%d bodyparts=%d "
-                     "textures=%d uvcoords=%d\n", (const char *)(h + 8),
-                     numbones, nbody, ntex, uv);
-        }
-    }
-    if (real_studio_set_header)
-        real_studio_set_header(header);
-}
-
-/* ---------- model fast path ----------
- * Our own StudioDrawPoints: skin with the engine's bone matrices, light the
- * normals like GoldSrc (ambient + hemispherical "lambert" shading in bone
- * space), and feed strips/fans straight into the Vulkan batching instead of
- * thousands of intercepted GL calls.  Safety: a submodel only switches to
- * it after its first draws matched the engine's output vertex by vertex
- * (positions, UVs, texture, colour); the engine's light gamma table is
- * learned from those same draws.  Anything unusual stays on the engine path.
- * Layouts: Sven Co-op 5.26 SDK (engine/studio.h, common/entity_state.h,
- * common/com_model.h, common/cvardef.h), i386. */
+#define ESA_MOD_FOR_NAME 3
+#define ESA_MOD_EXTRADATA 4
 #define ESA_GET_CURRENT_ENTITY 6
 #define ESA_GET_CVAR 11
+#define ESA_GET_VIEW_INFO 12
 #define ESA_GET_BONE_TRANSFORM 16
 #define ESA_GET_LIGHT_TRANSFORM 17
+#define ESA_STUDIO_SETUP_MODEL 20
 #define ESA_STUDIO_SETUP_LIGHTING 24
+#define ESA_STUDIO_DRAW_POINTS 25
+#define ESA_STUDIO_SETUP_SKIN 29
 #define ESA_GET_FORCE_FACE_FLAGS 33
+#define ESA_STUDIO_SET_HEADER 35
+#define ESA_SET_RENDER_MODEL 36
+#define ESA_NUM_ENTRIES 46
+
 #define STUDIO_NF_FLATSHADE 0x0001u
 #define STUDIO_NF_CHROME 0x0002u
 #define STUDIO_NF_FULLBRIGHT 0x0004u
+#define STUDIO_NF_ALPHA 0x0010u
 #define STUDIO_NF_ADDITIVE 0x0020u
 #define STUDIO_NF_MASKED 0x0040u
-#define STUDIO_MAX_VERTS 2048
+#define STUDIO_NF_UV_COORDS 0x80000000u
+#define STUDIO_MAX_VERTS 65536
 #define STUDIO_MAX_BONES 128
-#define STUDIO_VALIDATE_DRAWS 3
 #define LIGHT_SLOTS 1025 /* (int)(illum * 4) in 0..1020, + fullbright */
 
 typedef struct { unsigned char r, g, b; } sc_color24;
@@ -5964,53 +6213,215 @@ typedef struct { /* entity_state_t */
 #define SC_ENT_CURSTATE (8 + 2 * sizeof(sc_entity_state_t))
 
 typedef struct { int ambientlight, shadelight; float color[3]; float *plightvec; } sc_alight_t;
+typedef int (*fn_hud_get_studio_iface)(int, void **, void **);
+typedef void (*fn_studio_void)(void);
+typedef void (*fn_studio_set_header)(void *);
+typedef void (*fn_studio_set_render_model)(void *);
+typedef void (*fn_studio_setup_model)(int, void **, void **);
 typedef void *(*fn_studio_ptr)(void);
+typedef void *(*fn_studio_mod_for_name)(const char *, int);
+typedef void *(*fn_studio_mod_extradata)(void *);
 typedef void *(*fn_studio_get_cvar)(const char *);
+typedef void (*fn_studio_get_view_info)(float *, float *, float *, float *);
 typedef void (*fn_studio_setup_lighting)(sc_alight_t *);
+typedef void (*fn_studio_setup_skin)(void *, int);
 typedef int (*fn_studio_int)(void);
+
+static fn_hud_get_studio_iface real_hud_get_studio_iface;
+static fn_studio_void real_studio_draw_points;
+static fn_studio_set_header real_studio_set_header;
+static fn_studio_set_render_model real_studio_set_render_model;
+static fn_studio_setup_model real_studio_setup_model;
+static fn_studio_mod_for_name studio_mod_for_name;
+static fn_studio_mod_extradata studio_mod_extradata;
 static fn_studio_ptr studio_get_current_entity, studio_get_bone_transform,
     studio_get_light_transform;
 static fn_studio_get_cvar studio_get_cvar;
+static fn_studio_get_view_info studio_get_view_info;
 static fn_studio_setup_lighting real_studio_setup_lighting;
+static fn_studio_setup_skin studio_setup_skin;
 static fn_studio_int studio_get_force_face_flags;
+static const unsigned char *studio_hdr;        /* current studiohdr_t */
+static void *studio_render_model;              /* current model_t */
+static const unsigned char *studio_psubmodel;  /* from StudioSetupModel */
 static int studio_bodypart = -1;               /* last StudioSetupModel arg */
 static sc_alight_t studio_light;
 static int studio_fast_enabled = 1;    /* VKSKELETON_STUDIO=0 disables */
-static float light_table[LIGHT_SLOTS]; /* learned engine light values */
-static float studio_out[STUDIO_CAP_MAX][10];  /* our output when validating */
-static int studio_cap_ls[STUDIO_CAP_MAX];     /* its light slots */
+static float light_table[LIGHT_SLOTS]; /* engine light gamma curve */
 static unsigned char light_known[LIGHT_SLOTS];
 
-/* per-submodel validation state */
-#define SUBMODEL_SLOTS 4096
-static struct { const void *key; int state; int ok; } submodels[SUBMODEL_SLOTS];
+static int rd_i(const unsigned char *p, int off) { int v; memcpy(&v, p + off, 4); return v; }
 
-static int *submodel_entry(const void *key, int **ok)
+static float studio_cvar_float(const char *name, float def)
 {
-    unsigned h = (unsigned)((uintptr_t)key >> 4) & (SUBMODEL_SLOTS - 1);
-    int n;
-    for (n = 0; n < SUBMODEL_SLOTS; n++, h = (h + 1) & (SUBMODEL_SLOTS - 1)) {
-        if (submodels[h].key == key || !submodels[h].key) {
-            submodels[h].key = key;
-            *ok = &submodels[h].ok;
-            return &submodels[h].state; /* 0 unknown, 1 fast, -1 engine */
+    const unsigned char *cv = studio_get_cvar ? studio_get_cvar(name) : NULL;
+    float v = def;
+    if (cv)
+        memcpy(&v, cv + 12, 4); /* cvar_t.value */
+    return v;
+}
+
+/* Populate light_table[] directly using GoldSrc's BuildGammaTable math
+ * (gamma, lightgamma, brightness cvars), so studio models never need
+ * validation draws to learn the light curve. */
+static void studio_update_light_table(void)
+{
+    static float last_g = -1.0f, last_lg = -1.0f, last_br = -1.0f;
+    float g = studio_cvar_float("gamma", 2.5f);
+    float lg = studio_cvar_float("lightgamma", 2.5f);
+    float br = studio_cvar_float("brightness", 0.0f);
+    float g1, g3;
+    int i;
+
+    if (g < 1.8f) g = 1.8f;
+    if (g > 3.0f) g = 3.0f;
+    if (lg < 1.8f) lg = 1.8f;
+    if (g == last_g && lg == last_lg && br == last_br && light_known[0])
+        return;
+    last_g = g;
+    last_lg = lg;
+    last_br = br;
+    g1 = 1.0f / g;
+    if (br <= 0.0f)
+        g3 = 0.125f;
+    else if (br > 1.0f)
+        g3 = 0.05f;
+    else
+        g3 = 0.125f - br * br * 0.075f;
+    for (i = 0; i < 1024; i++) {
+        float f = powf((float)i / 1023.0f, lg), inf;
+        int v;
+        if (br > 1.0f)
+            f *= br;
+        if (f <= g3)
+            inf = (f / g3) * 0.125f;
+        else
+            inf = 0.125f + ((f - g3) / (1.0f - g3)) * 0.875f;
+        v = (int)(1023.0f * powf(inf, g1));
+        if (v < 0) v = 0;
+        if (v > 1023) v = 1023;
+        light_table[i] = (float)v * (1.0f / 1023.0f);
+        light_known[i] = 1;
+    }
+    light_table[LIGHT_SLOTS - 1] = 1.0f;
+    light_known[LIGHT_SLOTS - 1] = 1;
+    skin_lut_done = 0;
+}
+
+/* Resolve the texture studiohdr_t: either h itself, or the separate <model>T.mdl
+ * when h->textureindex == 0 (like R_GetStudioTextureHeader / hw.so). */
+#define STUDIO_TEXHDR_CACHE 256
+static struct {
+    const unsigned char *hdr;
+    const unsigned char *thdr;
+    char name[64];
+} studio_texhdr_cache[STUDIO_TEXHDR_CACHE];
+static int studio_texhdr_count;
+
+static const unsigned char *studio_texture_header(const unsigned char *h)
+{
+    const unsigned char *th = NULL;
+    void *rmod = studio_render_model, *texmod = NULL;
+    const char *src_name = NULL;
+    char base[256], tname[264];
+    size_t len, i;
+    int k;
+
+    if (!h)
+        return NULL;
+    if (rd_i(h, 180) > 0 && rd_i(h, 184) > 0)
+        return h;
+    for (k = 0; k < studio_texhdr_count; k++) {
+        if (studio_texhdr_cache[k].hdr == h &&
+            !memcmp(studio_texhdr_cache[k].name, h + 8, 64))
+            return studio_texhdr_cache[k].thdr;
+    }
+    if (!studio_mod_extradata)
+        return NULL;
+    if (rmod && (const unsigned char *)studio_mod_extradata(rmod) == h) {
+        memcpy(&texmod, (const unsigned char *)rmod + 0xac, sizeof(void *));
+        if (texmod)
+            th = (const unsigned char *)studio_mod_extradata(texmod);
+        src_name = (const char *)rmod;
+    }
+    if ((!th || rd_i(th, 180) <= 0 || rd_i(th, 184) <= 0) &&
+        studio_mod_for_name) {
+        if (!src_name || !src_name[0])
+            src_name = (const char *)(h + 8);
+        if (src_name[0]) {
+            if ( strncasecmp(src_name, "models/", 7) != 0 &&
+                 strncasecmp(src_name, "models\\", 7) != 0)
+                snprintf(base, sizeof(base), "models/%.240s", src_name);
+            else
+                snprintf(base, sizeof(base), "%.255s", src_name);
+            for (i = 0; base[i]; i++)
+                if (base[i] == '\\')
+                    base[i] = '/';
+            len = strlen(base);
+            if (len > 4 && !strcasecmp(base + len - 4, ".mdl"))
+                base[len - 4] = '\0';
+            snprintf(tname, sizeof(tname), "%sT.mdl", base);
+            texmod = studio_mod_for_name(tname, 0);
+            if (!texmod) {
+                snprintf(tname, sizeof(tname), "%st.mdl", base);
+                texmod = studio_mod_for_name(tname, 0);
+            }
+            if (texmod) {
+                if (rmod &&
+                    (const unsigned char *)studio_mod_extradata(rmod) == h)
+                    memcpy((unsigned char *)rmod + 0xac, &texmod,
+                           sizeof(void *));
+                th = (const unsigned char *)studio_mod_extradata(texmod);
+            }
         }
+    }
+    if (th && rd_i(th, 180) > 0 && rd_i(th, 184) > 0) {
+        int slot = studio_texhdr_count < STUDIO_TEXHDR_CACHE
+                       ? studio_texhdr_count++
+                       : (int)(((uintptr_t)h >> 4) & (STUDIO_TEXHDR_CACHE - 1));
+        studio_texhdr_cache[slot].hdr = h;
+        studio_texhdr_cache[slot].thdr = th;
+        memcpy(studio_texhdr_cache[slot].name, h + 8, 64);
+        return th;
     }
     return NULL;
 }
 
-static int rd_i(const unsigned char *p, int off) { int v; memcpy(&v, p + off, 4); return v; }
+static GLuint studio_resolve_tex_gl_id(const unsigned char *th,
+                                       const unsigned char *tx, int skin_tex)
+{
+    const char *name = (const char *)tx;
+    GLuint gl_id = (GLuint)rd_i(tx, 76);
 
-/* The submodel being drawn, computed like GoldSrc's StudioSetupModel:
- * index = (curstate.body / base) % nummodels.  The out-parameter of the
- * client's StudioSetupModel is not the submodel in Sven 5.26 (it pointed
- * ~900 MB away from the header).  Offsets: see docs/NOTES.md. */
+    if (studio_setup_skin &&
+        (gl_id == 0 || !strncasecmp(name, "DM_Base.bmp", 11) ||
+         !strncasecmp(name, "Remap", 5))) {
+        GLuint saved = unit_texture[0];
+        studio_setup_skin((void *)th, skin_tex);
+        if (unit_texture[0])
+            gl_id = unit_texture[0];
+        else
+            gl_id = (GLuint)rd_i(tx, 76);
+        unit_texture[0] = saved;
+    }
+    return gl_id;
+}
+
+/* The submodel being drawn: use the engine's psubmodel (in Sven 5.26
+ * StudioSetupModel writes &psubmodel into *ppsubmodel), falling back to
+ * GoldSrc's (curstate.body / base) % nummodels formula. */
 static const unsigned char *studio_current_submodel(void)
 {
     const unsigned char *h = studio_hdr, *bp, *ent;
-    int nm, base, mi;
+    int len, nm, base, mi;
 
-    if (!h || studio_bodypart < 0 || studio_bodypart >= rd_i(h, 204) ||
+    if (!h)
+        return NULL;
+    len = rd_i(h, 72);
+    if (studio_psubmodel && len > 0 && studio_psubmodel >= h &&
+        studio_psubmodel + 112 <= h + len)
+        return studio_psubmodel;
+    if (studio_bodypart < 0 || studio_bodypart >= rd_i(h, 204) ||
         rd_i(h, 208) <= 0 || !studio_get_current_entity)
         return NULL;
     bp = h + rd_i(h, 208) + studio_bodypart * 76;
@@ -6027,9 +6438,16 @@ static const unsigned char *studio_current_submodel(void)
 static void vk_StudioSetupModel(int bodypart, void **ppbodypart,
                                 void **ppsubmodel)
 {
+    studio_psubmodel = NULL;
     if (real_studio_setup_model)
         real_studio_setup_model(bodypart, ppbodypart, ppsubmodel);
     studio_bodypart = bodypart;
+    if (ppsubmodel && *ppsubmodel && studio_hdr) {
+        const unsigned char *cand = *(const unsigned char **)*ppsubmodel;
+        int len = rd_i(studio_hdr, 72);
+        if (len > 0 && cand >= studio_hdr && cand + 112 <= studio_hdr + len)
+            studio_psubmodel = cand;
+    }
 }
 
 static void vk_StudioSetupLighting(sc_alight_t *plighting)
@@ -6040,16 +6458,13 @@ static void vk_StudioSetupLighting(sc_alight_t *plighting)
         real_studio_setup_lighting(plighting);
 }
 
-/* Our version of the draw, into out[] (x y z u v r g b a slot) when
- * validating, or straight into the Vulkan batches when out == NULL.
- * Returns the vertex count, or -1 if this draw must use the engine path. */
 /* ---------- GPU skinning: static submodel geometry ----------
- * Each (submodel, skin) is expanded once into skin_vb/skin_ib exactly as
- * studio_draw_fast() would emit it (same strip/fan winding), but in model
- * space with bone indices; the skinned vertex shader does the rest. */
+ * Each (submodel, skin) is expanded into skin_vb/skin_ib in model space
+ * with bone indices; all bodyparts/submodels of a model are preloaded when
+ * its header is bound via StudioSetHeader / SetRenderModel. */
 typedef struct { uint32_t first, count; } skin_mesh_t;
 typedef struct {
-    const void *sm, *hdr;
+    const void *sm, *hdr, *thdr;
     int skin, numverts;
     char name[16];          /* submodel name: detects reused addresses */
     uint32_t mesh0;         /* first entry in skin_meshes[] */
@@ -6057,9 +6472,12 @@ typedef struct {
 } skin_model_t;
 #define SKIN_MODELS 4096    /* hash table, power of two */
 #define SKIN_MESHES 65536
+#define PRELOADED_HDRS_MAX 512
 static skin_model_t skin_models[SKIN_MODELS];
 static skin_mesh_t skin_meshes[SKIN_MESHES];
 static uint32_t skin_model_count, skin_mesh_used, skin_vtx_used, skin_idx_used;
+static const unsigned char *preloaded_hdrs[PRELOADED_HDRS_MAX];
+static int preloaded_hdr_count;
 
 /* Buffers full (or many maps' models cached): start over.  Only at the
  * start of a frame, once nothing in flight can read the old contents. */
@@ -6073,13 +6491,17 @@ static void skin_cache_reset(void)
     completed_serial = frame_serial;
     memset(skin_models, 0, sizeof(skin_models));
     skin_model_count = skin_mesh_used = skin_vtx_used = skin_idx_used = 0;
+    preloaded_hdr_count = 0;
+    studio_texhdr_count = 0;
     skin_reset_pending = 0;
     logmsg("vkskeleton: GPU skinning cache reset\n");
 }
 
 static const skin_model_t *skin_model_get(const unsigned char *h,
+                                          const unsigned char *th,
                                           const unsigned char *sm, int skin,
-                                          const short *skinref, int texidx)
+                                          const short *skinref, int nskinref,
+                                          int ntex, int texidx)
 {
     uint32_t slot = (uint32_t)(((uintptr_t)sm >> 4) * 2654435761u ^
                                (uint32_t)skin * 40503u) & (SKIN_MODELS - 1);
@@ -6095,11 +6517,14 @@ static const skin_model_t *skin_model_get(const unsigned char *h,
     skin_model_t *e;
     int m;
 
+    if (!vb || !ib || numbones <= 0 || numbones > STUDIO_MAX_BONES ||
+        numverts <= 0 || numnorms <= 0 || nummesh <= 0)
+        return NULL;
     for (;; slot = (slot + 1) & (SKIN_MODELS - 1)) {
         e = &skin_models[slot];
         if (!e->used)
             break;
-        if (e->sm == sm && e->hdr == h && e->skin == skin &&
+        if (e->sm == sm && e->hdr == h && e->thdr == th && e->skin == skin &&
             e->numverts == numverts && !memcmp(e->name, sm, sizeof(e->name)))
             return e;
     }
@@ -6110,17 +6535,28 @@ static const skin_model_t *skin_model_get(const unsigned char *h,
     }
     for (m = 0; m < nummesh; m++) {
         const unsigned char *me = mesh0 + m * 20;
-        const unsigned char *tx = h + texidx + skinref[rd_i(me, 8)] * 80;
+        int ref = rd_i(me, 8), w, ht;
+        const unsigned char *tx;
         const short *cmd = (const short *)(h + rd_i(me, 4));
-        float s_scale = 1.0f / (float)rd_i(tx, 68);
-        float t_scale = 1.0f / (float)rd_i(tx, 72);
+        float s_scale, t_scale, flags, pad;
         uint32_t fl, first = ic;
-        float flags;
         int n;
 
+        if (ref < 0 || ref >= nskinref || skinref[ref] < 0 ||
+            skinref[ref] >= ntex)
+            return NULL;
+        tx = th + texidx + skinref[ref] * 80;
+        w = rd_i(tx, 68);
+        ht = rd_i(tx, 72);
+        if (w <= 0 || ht <= 0)
+            return NULL;
+        s_scale = 1.0f / (float)w;
+        t_scale = 1.0f / (float)ht;
         memcpy(&fl, tx + 64, 4);
         flags = (fl & STUDIO_NF_FULLBRIGHT) ? 2.0f
               : (fl & STUDIO_NF_FLATSHADE) ? 1.0f : 0.0f;
+        pad = ((fl & STUDIO_NF_MASKED) ? 1.0f : 0.0f) +
+              ((fl & STUDIO_NF_CHROME) ? 2.0f : 0.0f);
         while ((n = *cmd++) != 0) {
             int fan = n < 0, j;
             uint32_t base = vc;
@@ -6144,7 +6580,7 @@ static const skin_model_t *skin_model_get(const unsigned char *h,
                 o->bone = (float)(vbone[vi] < STUDIO_MAX_BONES ? vbone[vi] : 0);
                 o->nbone = (float)(nbone[ni] < numbones ? nbone[ni] : 0);
                 o->flags = flags;
-                o->pad = 0.0f;
+                o->pad = pad;
                 if (j < 2)
                     continue;
                 /* append_geometry's strip / fan winding */
@@ -6164,6 +6600,7 @@ static const skin_model_t *skin_model_get(const unsigned char *h,
     }
     e->sm = sm;
     e->hdr = h;
+    e->thdr = th;
     e->skin = skin;
     e->numverts = numverts;
     memcpy(e->name, sm, sizeof(e->name));
@@ -6176,12 +6613,96 @@ static const skin_model_t *skin_model_get(const unsigned char *h,
     return e;
 }
 
+/* Preload all bodyparts and submodels of a studiohdr_t into the GPU skinning
+ * cache as soon as the model header is bound. */
+static void studio_preload_header(const unsigned char *h)
+{
+    const unsigned char *th;
+    const short *skinref;
+    int nbody, bpidx, ntex, texidx, nskinref, skinidx, b, j;
+
+    if (!h || !skin_ready || !studio_fast_enabled)
+        return;
+    for (b = 0; b < preloaded_hdr_count; b++)
+        if (preloaded_hdrs[b] == h)
+            return;
+    th = studio_texture_header(h);
+    if (!th)
+        return;
+    ntex = rd_i(th, 180);
+    texidx = rd_i(th, 184);
+    nskinref = rd_i(th, 192);
+    skinidx = rd_i(th, 200);
+    nbody = rd_i(h, 204);
+    bpidx = rd_i(h, 208);
+    if (ntex <= 0 || texidx <= 0 || nskinref <= 0 || skinidx <= 0 ||
+        nbody <= 0 || bpidx <= 0)
+        return;
+    skinref = (const short *)(th + skinidx);
+    for (b = 0; b < nbody; b++) {
+        const unsigned char *bp = h + bpidx + b * 76;
+        int nm = rd_i(bp, 64), mi = rd_i(bp, 72);
+        if (nm <= 0 || mi <= 0)
+            continue;
+        for (j = 0; j < nm; j++) {
+            const unsigned char *sm = h + mi + j * 112;
+            skin_model_get(h, th, sm, 0, skinref, nskinref, ntex, texidx);
+        }
+    }
+    if (preloaded_hdr_count < PRELOADED_HDRS_MAX)
+        preloaded_hdrs[preloaded_hdr_count++] = h;
+}
+
+static void vk_StudioSetHeader(void *header)
+{
+    static const void *seen[24];
+    static int nseen;
+    int i;
+
+    studio_hdr = (const unsigned char *)header;
+    studio_psubmodel = NULL;
+    if (header && nseen < 24) {
+        for (i = 0; i < nseen && seen[i] != header; i++)
+            ;
+        if (i == nseen) {
+            const unsigned char *h = studio_hdr;
+            int numbones, ntex, texidx, nbody, uv = 0, k;
+            memcpy(&numbones, h + 140, 4);
+            memcpy(&ntex, h + 180, 4);
+            memcpy(&texidx, h + 184, 4);
+            memcpy(&nbody, h + 204, 4);
+            for (k = 0; texidx > 0 && k < ntex && k < 64; k++) {
+                uint32_t fl;
+                memcpy(&fl, h + texidx + k * 80 + 64, 4);
+                if (fl & STUDIO_NF_UV_COORDS)
+                    uv++;
+            }
+            seen[nseen++] = header;
+            logf_msg("vkskeleton: studio model %.64s bones=%d bodyparts=%d "
+                     "textures=%d uvcoords=%d\n", (const char *)(h + 8),
+                     numbones, nbody, ntex, uv);
+        }
+    }
+    if (real_studio_set_header)
+        real_studio_set_header(header);
+    studio_preload_header(studio_hdr);
+}
+
+static void vk_StudioSetRenderModel(void *model)
+{
+    studio_render_model = model;
+    if (real_studio_set_render_model)
+        real_studio_set_render_model(model);
+    studio_preload_header(studio_hdr);
+}
+
 /* The engine's light value per slot; slots not seen yet are interpolated
  * between learned neighbours (the table is a smooth gamma curve). */
 static void skin_write_lut(float *dst)
 {
     int i, j, prev = -1;
 
+    studio_update_light_table();
     for (i = 0; i < LIGHT_SLOTS; i++) {
         if (!light_known[i])
             continue;
@@ -6196,31 +6717,80 @@ static void skin_write_lut(float *dst)
         dst[j] = prev < 0 ? 0.0f : light_table[prev];
 }
 
+static void studio_compute_chrome_bones(int numbones,
+                                        float (*lbones)[STUDIO_MAX_BONES][3][4],
+                                        float scale,
+                                        float (*cright)[3], float (*cup)[3])
+{
+    float vorg[3] = {0.0f, 0.0f, 0.0f}, vup[3] = {0.0f, 0.0f, 1.0f};
+    float vright[3] = {0.0f, -1.0f, 0.0f}, vvpn[3] = {1.0f, 0.0f, 0.0f};
+    float inv_scale = (scale > 0.0f) ? (scale < 0.1f ? 10.0f : 1.0f / scale) : 1.0f;
+    int i;
+
+    if (studio_get_view_info)
+        studio_get_view_info(vorg, vup, vright, vvpn);
+    for (i = 0; i < numbones; i++) {
+        const float (*b)[4] = (*lbones)[i];
+        float dx = b[0][3] - vorg[0], dy = b[1][3] - vorg[1], dz = b[2][3] - vorg[2];
+        float dl = sqrtf(dx * dx + dy * dy + dz * dz);
+        float ux, uy, uz, ul, rx, ry, rz, rl;
+        if (dl > 1e-6f) {
+            dx /= dl; dy /= dl; dz /= dl;
+        }
+        ux = dy * vright[2] - dz * vright[1];
+        uy = dz * vright[0] - dx * vright[2];
+        uz = dx * vright[1] - dy * vright[0];
+        ul = sqrtf(ux * ux + uy * uy + uz * uz);
+        if (ul > 1e-6f) {
+            ux /= ul; uy /= ul; uz /= ul;
+        }
+        rx = dy * uz - dz * uy;
+        ry = dz * ux - dx * uz;
+        rz = dx * uy - dy * ux;
+        rl = sqrtf(rx * rx + ry * ry + rz * rz);
+        if (rl > 1e-6f) {
+            rx /= rl; ry /= rl; rz /= rl;
+        }
+        cright[i][0] = (rx * b[0][0] + ry * b[1][0] + rz * b[2][0]) * inv_scale;
+        cright[i][1] = (rx * b[0][1] + ry * b[1][1] + rz * b[2][1]) * inv_scale;
+        cright[i][2] = (rx * b[0][2] + ry * b[1][2] + rz * b[2][2]) * inv_scale;
+        cup[i][0] = (ux * b[0][0] + uy * b[1][0] + uz * b[2][0]) * inv_scale;
+        cup[i][1] = (ux * b[0][1] + uy * b[1][1] + uz * b[2][1]) * inv_scale;
+        cup[i][2] = (ux * b[0][2] + uy * b[1][2] + uz * b[2][2]) * inv_scale;
+    }
+}
+
 /* Draw the current submodel with the skinned shader.  Same inputs as the
  * CPU fast path after its eligibility checks.  Returns -1 to fall back. */
-static int studio_draw_gpu(const unsigned char *h, const unsigned char *sm,
-                           int skin, const short *skinref, int texidx,
-                           int numbones, float (*bones)[STUDIO_MAX_BONES][3][4],
-                           float (*blight)[3], float lambert)
+static int studio_draw_gpu(const unsigned char *h, const unsigned char *th,
+                           const unsigned char *sm, int skin,
+                           const short *skinref, int nskinref, int ntex,
+                           int texidx, int numbones,
+                           float (*bones)[STUDIO_MAX_BONES][3][4],
+                           float (*blight)[3], float (*cright)[3],
+                           float (*cup)[3], float lambert, int rendermode,
+                           uint32_t force_flags, float shell_scale)
 {
     const skin_model_t *e;
-    uint32_t need = ((uint32_t)(4 + numbones * 4) * 16 + skin_ubo_align - 1) &
+    uint32_t need = ((uint32_t)(4 + numbones * 6) * 16 + skin_ubo_align - 1) &
                     ~(skin_ubo_align - 1);
     uint32_t slot_base = cur_frame * SKIN_UBO_SLOT_BYTES, off;
     const unsigned char *mesh0 = h + rd_i(sm, 76);
     int nummesh = rd_i(sm, 72), m, i, k, emitted = 0;
-    float *u;
+    int force_chrome = (force_flags & STUDIO_NF_CHROME) != 0;
+    float *u, alpha;
 
     if (!skin_ready || !geometry_enabled || current_framebuffer != 0 ||
         !frame_slot_begin())
         return -1;
+    flush_world_batches(); /* model draws come after the world pass */
     compute_draw_state();
     if (ds.replace || ds.tex2)
         return -1;
     if (frame_batch_count + (uint32_t)nummesh > MAX_FRAME_BATCHES ||
         frame_cmd_count + (uint32_t)nummesh > MAX_FRAME_CMDS)
         return -1;
-    e = skin_model_get(h, sm, skin, skinref, texidx);
+    e = skin_model_get(h, th, sm, skin, skinref, nskinref, ntex, texidx);
     if (!e || !draw_matrix_ready())
         return -1;
     if (!skin_lut_done) {
@@ -6233,32 +6803,59 @@ static int studio_draw_gpu(const unsigned char *h, const unsigned char *sm,
     off = slot_base + skin_ubo_used;
     skin_ubo_used += need;
     u = (float *)((unsigned char *)skin_ubo_map + off);
+    alpha = (rendermode == 0) ? 1.0f
+          : (rendermode == 5) ? cur_color[0] : cur_color[3];
     u[0] = (float)studio_light.ambientlight;
     u[1] = (float)studio_light.shadelight;
     u[2] = lambert;
-    u[3] = 0.0f;
+    u[3] = (rendermode == 5 || shell_scale > 0.0f) ? 1.0f : 0.0f;
     for (k = 0; k < 3; k++)
-        u[4 + k] = studio_light.color[k] * ds.scale;
-    u[7] = 1.0f;
+        u[4 + k] = ((rendermode == 5 && shell_scale <= 0.0f)
+                        ? alpha
+                        : studio_light.color[k]) * ds.scale;
+    u[7] = alpha;
     u[8] = ds.alpha_ref;
     u[9] = ds.alpha_func;
-    u[10] = u[11] = 0.0f;
+    u[10] = shell_scale;
+    u[11] = force_chrome ? 1.0f : 0.0f;
     for (i = 0; i < numbones; i++) {
-        float *r = u + 16 + i * 16;
+        float *r = u + 16 + i * 24;
         memcpy(r, (*bones)[i], 12 * sizeof(float));
         r[12] = blight[i][0];
         r[13] = blight[i][1];
         r[14] = blight[i][2];
         r[15] = 0.0f;
+        r[16] = cright[i][0];
+        r[17] = cright[i][1];
+        r[18] = cright[i][2];
+        r[19] = 0.0f;
+        r[20] = cup[i][0];
+        r[21] = cup[i][1];
+        r[22] = cup[i][2];
+        r[23] = 0.0f;
     }
     for (m = 0; m < nummesh; m++) {
         const skin_mesh_t *ms = &skin_meshes[e->mesh0 + (uint32_t)m];
-        const unsigned char *tx = h + texidx + skinref[rd_i(mesh0 + m * 20, 8)] * 80;
-        vk_texture_t *vt = get_texture_slot((GLuint)rd_i(tx, 76), 0);
+        int skin_tex = skinref[rd_i(mesh0 + m * 20, 8)];
+        const unsigned char *tx = th + texidx + skin_tex * 80;
+        GLuint gl_id = force_chrome ? unit_texture[0]
+                                    : studio_resolve_tex_gl_id(th, tx, skin_tex);
+        vk_texture_t *vt = get_texture_slot(gl_id, 0);
+        uint32_t fl, pkey = cur_draw_pkey | PKEY_SKIN;
         frame_batch_t *b;
 
         if (!ms->count)
             continue;
+        memcpy(&fl, tx + 64, 4);
+        fl |= force_flags;
+        if (shell_scale > 0.0f) {
+            pkey = (pkey & ~3u & ~(1u << 3)) | BLEND_ADD_ONE;
+        } else if ((fl & STUDIO_NF_MASKED) && rendermode != 5) {
+            if (depth_test_enabled)
+                pkey |= 1u << 3;
+        } else if ((fl & STUDIO_NF_ADDITIVE) && rendermode == 0) {
+            pkey = (pkey & ~3u & ~(1u << 3)) | BLEND_ADD_ONE;
+        }
         frame_cmds[frame_cmd_count].type = FCMD_DRAW;
         frame_cmds[frame_cmd_count].a = frame_batch_count;
         frame_cmd_count++;
@@ -6268,7 +6865,7 @@ static int studio_draw_gpu(const unsigned char *h, const unsigned char *sm,
         b->tex = (vt && vt->desc_set && vt->valid) ? (uint32_t)(vt - vk_textures) : 0;
         b->tex2 = 0;
         b->mat = cur_draw_mat;
-        b->pkey = cur_draw_pkey | PKEY_SKIN;
+        b->pkey = pkey;
         b->sref = cur_draw_sref;
         b->bias_s = cur_draw_bias_s;
         b->bias_c = cur_draw_bias_c;
@@ -6283,14 +6880,17 @@ static int studio_draw_fast(float (*out)[10], unsigned out_max, int gpu)
     static float xv[STUDIO_MAX_VERTS][3];
     static int lv_slot[STUDIO_MAX_VERTS];
     float blight[STUDIO_MAX_BONES][3];
-    const unsigned char *h = studio_hdr, *sm = studio_current_submodel(), *ent;
+    float cright[STUDIO_MAX_BONES][3];
+    float cup[STUDIO_MAX_BONES][3];
+    const unsigned char *h = studio_hdr, *th, *sm = studio_current_submodel(), *ent;
     const sc_entity_state_t *cs;
     float (*bones)[STUDIO_MAX_BONES][3][4];
     float (*lbones)[STUDIO_MAX_BONES][3][4];
     const float *lvec;
     int numverts, numnorms, nummesh, numbones, ntex, texidx, skinidx, nskinref,
-        nfam, skin, m, i, k, emitted = 0, norm_base = 0;
-    float lambert = 1.5f;
+        nfam, skin, m, i, k, emitted = 0, norm_base = 0, has_chrome = 0;
+    uint32_t force_flags = 0;
+    float lambert = 1.5f, alpha, shell_scale = 0.0f;
     const unsigned char *vbone, *nbone, *mesh0;
     const float *verts, *norms;
     const short *skinref;
@@ -6298,22 +6898,31 @@ static int studio_draw_fast(float (*out)[10], unsigned out_max, int gpu)
     if (!h || !sm || !studio_get_bone_transform || !studio_get_light_transform ||
         !studio_get_current_entity || !studio_light.plightvec)
         SF_FAIL(SF_INPUT);
-    if (studio_get_force_face_flags && studio_get_force_face_flags())
-        SF_FAIL(SF_FACEFLAGS);           /* chrome / glow shell passes */
+    if (studio_get_force_face_flags)
+        force_flags = (uint32_t)studio_get_force_face_flags();
     ent = (const unsigned char *)studio_get_current_entity();
     if (!ent)
         SF_FAIL(SF_ENTITY);
     cs = (const sc_entity_state_t *)(ent + SC_ENT_CURSTATE);
-    if (cs->rendermode != 0 || cs->renderfx != 0)
-        SF_FAIL(SF_RENDER);              /* transparent / fx entities */
-    ntex = rd_i(h, 180); texidx = rd_i(h, 184);
+    if (cs->renderfx == 19) { /* kRenderFxGlowShell */
+        shell_scale = (float)cs->renderamt * 0.05f;
+        if (shell_scale < 0.05f)
+            shell_scale = 0.05f;
+        force_flags |= STUDIO_NF_CHROME;
+    }
+    if (force_flags & STUDIO_NF_CHROME)
+        has_chrome = 1;
+    th = studio_texture_header(h);
+    if (!th)
+        SF_FAIL(SF_TEXHDR);
+    ntex = rd_i(th, 180); texidx = rd_i(th, 184);
     if (ntex <= 0 || texidx <= 0)
-        SF_FAIL(SF_TEXHDR);              /* textures in a separate T.mdl */
+        SF_FAIL(SF_TEXHDR);
     numbones = rd_i(h, 140);
     numverts = rd_i(sm, 80); numnorms = rd_i(sm, 92); nummesh = rd_i(sm, 72);
     if (numbones <= 0 || numbones > STUDIO_MAX_BONES || numverts <= 0 ||
-        numverts > STUDIO_MAX_VERTS || numnorms <= 0 ||
-        numnorms > STUDIO_MAX_VERTS || nummesh <= 0) {
+        (!gpu && numverts > STUDIO_MAX_VERTS) || numnorms <= 0 ||
+        (!gpu && numnorms > STUDIO_MAX_VERTS) || nummesh <= 0) {
         static int logged;
         if (logged++ < 8)
             logf_msg("vkskeleton: studio sizes: hdr=%.64s bones=%d "
@@ -6323,33 +6932,31 @@ static int studio_draw_fast(float (*out)[10], unsigned out_max, int gpu)
                      numnorms, studio_bodypart);
         SF_FAIL(SF_SIZES);
     }
-    skinidx = rd_i(h, 200); nskinref = rd_i(h, 192); nfam = rd_i(h, 196);
-    skinref = (const short *)(h + skinidx);
+    skinidx = rd_i(th, 200); nskinref = rd_i(th, 192); nfam = rd_i(th, 196);
+    if (skinidx <= 0 || nskinref <= 0)
+        SF_FAIL(SF_TEXHDR);
+    skinref = (const short *)(th + skinidx);
     skin = cs->skin;
-    if (skin != 0 && skin < nfam)
+    if (skin > 0 && skin < nfam)
         skinref += skin * nskinref;
+    else
+        skin = 0;
     mesh0 = h + rd_i(sm, 76);
-    /* every mesh texture must be a plain one */
     for (m = 0; m < nummesh; m++) {
         int ref = rd_i(mesh0 + m * 20, 8);
         uint32_t fl;
         if (ref < 0 || ref >= nskinref || skinref[ref] < 0 || skinref[ref] >= ntex)
             SF_FAIL(SF_TEXFLAGS);
-        memcpy(&fl, h + texidx + skinref[ref] * 80 + 64, 4);
-        if (fl & (STUDIO_NF_CHROME | STUDIO_NF_ADDITIVE | STUDIO_NF_MASKED |
-                  STUDIO_NF_UV_COORDS))
-            SF_FAIL(SF_TEXFLAGS);
+        memcpy(&fl, th + texidx + skinref[ref] * 80 + 64, 4);
+        if ((fl | force_flags) & STUDIO_NF_CHROME)
+            has_chrome = 1;
     }
 
     bones = (float (*)[STUDIO_MAX_BONES][3][4])studio_get_bone_transform();
     lbones = (float (*)[STUDIO_MAX_BONES][3][4])studio_get_light_transform();
     if (!bones || !lbones)
         SF_FAIL(SF_BONES);
-    if (studio_get_cvar) {
-        const unsigned char *cv = studio_get_cvar("lambert");
-        if (cv)
-            memcpy(&lambert, cv + 12, 4); /* cvar_t.value */
-    }
+    lambert = studio_cvar_float("lambert", 1.5f);
     if (lambert <= 1.0f)
         lambert = 1.0f;
 
@@ -6369,9 +6976,17 @@ static int studio_draw_fast(float (*out)[10], unsigned out_max, int gpu)
         for (k = 0; k < 3; k++)
             blight[i][k] = lvec[0] * b[0][k] + lvec[1] * b[1][k] + lvec[2] * b[2][k];
     }
+    if (has_chrome) {
+        studio_compute_chrome_bones(numbones, lbones, cs->scale, cright, cup);
+    } else {
+        memset(cright, 0, (size_t)numbones * sizeof(cright[0]));
+        memset(cup, 0, (size_t)numbones * sizeof(cup[0]));
+    }
     if (gpu)
-        return studio_draw_gpu(h, sm, skin, skinref, texidx, numbones, bones,
-                               blight, lambert);
+        return studio_draw_gpu(h, th, sm, skin, skinref, nskinref, ntex, texidx,
+                               numbones, bones, blight, cright, cup, lambert,
+                               cs->rendermode, force_flags, shell_scale);
+    studio_update_light_table();
     /* light every normal with its mesh's texture flags */
     nbone = h + rd_i(sm, 96);
     norms = (const float *)(h + rd_i(sm, 100));
@@ -6379,10 +6994,10 @@ static int studio_draw_fast(float (*out)[10], unsigned out_max, int gpu)
         const unsigned char *me = mesh0 + m * 20;
         int nn = rd_i(me, 12), ref = rd_i(me, 8);
         uint32_t fl;
-        memcpy(&fl, h + texidx + skinref[ref] * 80 + 64, 4);
+        memcpy(&fl, th + texidx + skinref[ref] * 80 + 64, 4);
         for (i = 0; i < nn && norm_base + i < numnorms; i++) {
             int j = norm_base + i;
-            if (fl & STUDIO_NF_FULLBRIGHT) {
+            if ((fl & STUDIO_NF_FULLBRIGHT) || cs->rendermode == 5) {
                 lv_slot[j] = LIGHT_SLOTS - 1;
                 continue;
             }
@@ -6413,25 +7028,54 @@ static int studio_draw_fast(float (*out)[10], unsigned out_max, int gpu)
     }
 
     /* emit strips / fans mesh by mesh, in the engine's order */
+    alpha = (cs->rendermode == 0) ? 1.0f
+          : (cs->rendermode == 5) ? cur_color[0] : cur_color[3];
     {
         GLuint saved_tex = unit_texture[0];
         int saved_en = unit_tex_enabled[0];
+        int saved_at = alpha_test_enabled;
+        GLenum saved_af = cur_alpha_func;
+        GLfloat saved_ar = cur_alpha_ref;
+        int saved_bl = blend_enabled;
+        GLenum saved_bs = cur_blend_src, saved_bd = cur_blend_dst;
+        int saved_dw = depth_write_enabled;
         float saved_color[4], su = cur_u, svv = cur_v;
         memcpy(saved_color, cur_color, sizeof(saved_color));
         for (m = 0; m < nummesh; m++) {
             const unsigned char *me = mesh0 + m * 20;
-            const unsigned char *tx = h + texidx + skinref[rd_i(me, 8)] * 80;
+            int skin_tex = skinref[rd_i(me, 8)];
+            const unsigned char *tx = th + texidx + skin_tex * 80;
             const short *cmd = (const short *)(h + rd_i(me, 4));
             float s_scale = 1.0f / (float)rd_i(tx, 68);
             float t_scale = 1.0f / (float)rd_i(tx, 72);
-            GLuint gl_id = (GLuint)rd_i(tx, 76);
+            GLuint gl_id = studio_resolve_tex_gl_id(th, tx, skin_tex);
             vk_texture_t *vt = get_texture_slot(gl_id, 0);
             float slot = vt ? (float)(vt - vk_textures) : 0.0f;
+            uint32_t fl;
             int n;
 
+            memcpy(&fl, tx + 64, 4);
             if (!out) {
                 unit_texture[0] = gl_id;
                 unit_tex_enabled[0] = 1;
+                alpha_test_enabled = saved_at;
+                cur_alpha_func = saved_af;
+                cur_alpha_ref = saved_ar;
+                blend_enabled = saved_bl;
+                cur_blend_src = saved_bs;
+                cur_blend_dst = saved_bd;
+                depth_write_enabled = saved_dw;
+                if ((fl & STUDIO_NF_MASKED) && cs->rendermode != 5) {
+                    alpha_test_enabled = 1;
+                    cur_alpha_func = GL_GREATER;
+                    cur_alpha_ref = 0.5f;
+                    depth_write_enabled = 1;
+                } else if ((fl & STUDIO_NF_ADDITIVE) && cs->rendermode == 0) {
+                    blend_enabled = 1;
+                    cur_blend_src = GL_ONE;
+                    cur_blend_dst = GL_ONE;
+                    depth_write_enabled = 0;
+                }
                 state_serial++;
             }
             while ((n = *cmd++) != 0) {
@@ -6446,37 +7090,39 @@ static int studio_draw_fast(float (*out)[10], unsigned out_max, int gpu)
                 }
                 for (; n > 0; n--, cmd += 4) {
                     int vi = cmd[0], ni = cmd[1], ls;
-                    float lv, c[4];
+                    float lv, c[4], u_coord, v_coord;
                     if (vi < 0 || vi >= numverts || ni < 0 || ni >= numnorms) {
                         sf_count[SF_TRICMD]++;
                         goto bad;
                     }
                     ls = lv_slot[ni];
-                    if (!light_known[ls]) {
-                        if (!out) {
-                            sf_count[SF_LIGHT]++;
-                            goto bad; /* not learned yet: engine path */
-                        }
-                        lv = 0.0f;
-                    } else {
-                        lv = light_table[ls];
-                    }
+                    lv = light_table[ls];
                     for (k = 0; k < 3; k++)
-                        c[k] = lv * studio_light.color[k];
-                    c[3] = 1.0f;
+                        c[k] = (cs->rendermode == 5) ? alpha : lv * studio_light.color[k];
+                    c[3] = alpha;
+                    if (fl & STUDIO_NF_CHROME) {
+                        const float *nm_v = norms + ni * 3;
+                        int bi = nbone[ni] < numbones ? nbone[ni] : 0;
+                        u_coord = (nm_v[0] * cright[bi][0] + nm_v[1] * cright[bi][1] +
+                                   nm_v[2] * cright[bi][2] + 1.0f) * 0.5f;
+                        v_coord = (nm_v[0] * cup[bi][0] + nm_v[1] * cup[bi][1] +
+                                   nm_v[2] * cup[bi][2] + 1.0f) * 0.5f;
+                    } else {
+                        u_coord = cmd[2] * s_scale;
+                        v_coord = cmd[3] * t_scale;
+                    }
                     if (out) {
                         float *o;
                         if ((unsigned)emitted >= out_max)
                             goto bad;
                         o = out[emitted];
                         o[0] = xv[vi][0]; o[1] = xv[vi][1]; o[2] = xv[vi][2];
-                        o[3] = cmd[2] * s_scale; o[4] = cmd[3] * t_scale;
+                        o[3] = u_coord; o[4] = v_coord;
                         o[5] = c[0]; o[6] = c[1]; o[7] = c[2]; o[8] = c[3];
                         o[9] = slot;
-                        studio_cap_ls[emitted] = ls;
                     } else {
-                        cur_u = cmd[2] * s_scale;
-                        cur_v = cmd[3] * t_scale;
+                        cur_u = u_coord;
+                        cur_v = v_coord;
                         memcpy(cur_color, c, sizeof(c));
                         push_im_vertex(xv[vi][0], xv[vi][1], xv[vi][2]);
                     }
@@ -6500,6 +7146,13 @@ bad:
         if (!out) {
             unit_texture[0] = saved_tex;
             unit_tex_enabled[0] = saved_en;
+            alpha_test_enabled = saved_at;
+            cur_alpha_func = saved_af;
+            cur_alpha_ref = saved_ar;
+            blend_enabled = saved_bl;
+            cur_blend_src = saved_bs;
+            cur_blend_dst = saved_bd;
+            depth_write_enabled = saved_dw;
             state_serial++;
             memcpy(cur_color, saved_color, sizeof(saved_color));
             cur_u = su;
@@ -6509,65 +7162,14 @@ bad:
     return emitted;
 }
 
-/* Compare the engine's captured output with ours; learn light values. */
-static int studio_validate(int ours)
-{
-    unsigned i;
-    int mc = 0, k;
-
-    if (ours < 0 || (unsigned)ours != studio_cap_n)
-        return 0;
-    for (k = 1; k < 3; k++)
-        if (studio_light.color[k] > studio_light.color[mc])
-            mc = k;
-    for (i = 0; i < studio_cap_n; i++) {
-        const float *e = studio_cap[i], *o = studio_out[i];
-        int ls = studio_cap_ls[i];
-        float lv;
-        for (k = 0; k < 3; k++)
-            if (fabsf(e[k] - o[k]) > 0.05f)
-                return 0;                /* position */
-        if (fabsf(e[3] - o[3]) > 1e-3f || fabsf(e[4] - o[4]) > 1e-3f ||
-            e[9] != o[9] || fabsf(e[8] - 1.0f) > 0.01f)
-            return 0;                    /* uv / texture / alpha */
-        if (studio_light.color[mc] < 0.05f)
-            return 0;
-        lv = e[5 + mc] / studio_light.color[mc];
-        if (light_known[ls] && fabsf(light_table[ls] - lv) > 0.01f) {
-            /* lit differently from the rest (seen: 1.0 = unlit/fullbright
-             * model): only this submodel keeps the engine path */
-            static int logged;
-            if (logged++ < 12)
-                logf_msg("vkskeleton: studio light mismatch: %.64s slot %d: "
-                         "%.3f vs %.3f\n", (const char *)(studio_hdr + 8), ls,
-                         light_table[ls], lv);
-            return 0;
-        }
-        light_table[ls] = lv;
-        light_known[ls] = 1;
-        for (k = 0; k < 3; k++)
-            if (fabsf(e[5 + k] - lv * studio_light.color[k]) > 0.01f)
-                return 0;                /* colour model differs */
-    }
-    return 1;
-}
-
 static void vk_StudioDrawPoints(void)
 {
     double t0 = now_ns();
-    int *state = NULL, *ok = NULL;
     const unsigned char *sub = studio_fast_enabled ? studio_current_submodel()
                                                    : NULL;
 
     studio_draw_calls++;
-    if (sub && should_skip_gl_draw() &&
-        blend_mode_from_state() == BLEND_OPAQUE)
-        state = submodel_entry(sub, &ok);
-
-    if (!state && studio_fast_enabled)
-        sf_count[!sub ? SF_NOSUB
-                 : !should_skip_gl_draw() ? SF_GLPATH : SF_BLEND]++;
-    if (state && *state == 1) {
+    if (sub && should_skip_gl_draw()) {
         if (studio_draw_fast(NULL, 0, 1) >= 0) {
             studio_gpu_calls++;
             studio_fast_calls++;
@@ -6579,36 +7181,8 @@ static void vk_StudioDrawPoints(void)
             studio_ns += now_ns() - t0;
             return;
         }
-    } else if (state && *state == 0) {
-        /* validation: the engine draws (and we record it), we compute */
-        studio_cap_n = 0;
-        studio_capture_on = 1;
-        if (real_studio_draw_points)
-            real_studio_draw_points();
-        studio_capture_on = 0;
-        {
-            static int logged_fast, logged_slow;
-            int ours = studio_draw_fast(studio_out, STUDIO_CAP_MAX, 0);
-            if (studio_validate(ours)) {
-                if (++*ok >= STUDIO_VALIDATE_DRAWS) {
-                    *state = 1;
-                    if (logged_fast++ < 12)
-                        logf_msg("vkskeleton: studio fast path: %.64s "
-                                 "(%.64s)\n", (const char *)(studio_hdr + 8),
-                                 (const char *)sub);
-                }
-            } else if (studio_fast_enabled && ours >= 0) {
-                /* ours < 0: not eligible this draw (fx, blend...): retry later */
-                *state = -1; /* real mismatch: this submodel keeps the engine path */
-                if (logged_slow++ < 12)
-                    logf_msg("vkskeleton: studio engine path: %.64s (%.64s) "
-                             "ours=%d engine=%u verts\n",
-                             (const char *)(studio_hdr + 8),
-                             (const char *)sub, ours, studio_cap_n);
-            }
-        }
-        studio_ns += now_ns() - t0;
-        return;
+    } else if (studio_fast_enabled) {
+        sf_count[!sub ? SF_NOSUB : SF_GLPATH]++;
     }
     if (real_studio_draw_points)
         real_studio_draw_points();
@@ -6619,15 +7193,24 @@ static int vk_HUD_GetStudioModelInterface(int version, void **ppinterface,
                                           void **pstudio)
 {
     if (pstudio && version == STUDIO_INTERFACE_VERSION) {
+        studio_mod_for_name = (fn_studio_mod_for_name)pstudio[ESA_MOD_FOR_NAME];
+        studio_mod_extradata =
+            (fn_studio_mod_extradata)pstudio[ESA_MOD_EXTRADATA];
         real_studio_setup_model =
             (fn_studio_setup_model)pstudio[ESA_STUDIO_SETUP_MODEL];
         real_studio_draw_points = (fn_studio_void)pstudio[ESA_STUDIO_DRAW_POINTS];
         real_studio_set_header =
             (fn_studio_set_header)pstudio[ESA_STUDIO_SET_HEADER];
+        real_studio_set_render_model =
+            (fn_studio_set_render_model)pstudio[ESA_SET_RENDER_MODEL];
         studio_get_current_entity = (fn_studio_ptr)pstudio[ESA_GET_CURRENT_ENTITY];
         studio_get_cvar = (fn_studio_get_cvar)pstudio[ESA_GET_CVAR];
+        studio_get_view_info =
+            (fn_studio_get_view_info)pstudio[ESA_GET_VIEW_INFO];
         studio_get_bone_transform = (fn_studio_ptr)pstudio[ESA_GET_BONE_TRANSFORM];
         studio_get_light_transform = (fn_studio_ptr)pstudio[ESA_GET_LIGHT_TRANSFORM];
+        studio_setup_skin =
+            (fn_studio_setup_skin)pstudio[ESA_STUDIO_SETUP_SKIN];
         studio_get_force_face_flags =
             (fn_studio_int)pstudio[ESA_GET_FORCE_FACE_FLAGS];
         real_studio_setup_lighting =
@@ -6636,6 +7219,8 @@ static int vk_HUD_GetStudioModelInterface(int version, void **ppinterface,
         pstudio[ESA_STUDIO_SETUP_MODEL] = (void *)vk_StudioSetupModel;
         pstudio[ESA_STUDIO_DRAW_POINTS] = (void *)vk_StudioDrawPoints;
         pstudio[ESA_STUDIO_SET_HEADER] = (void *)vk_StudioSetHeader;
+        pstudio[ESA_SET_RENDER_MODEL] = (void *)vk_StudioSetRenderModel;
+        studio_update_light_table();
         logf_msg("vkskeleton: studio interface hooked (version %d)\n", version);
     } else {
         logf_msg("vkskeleton: studio interface NOT hooked (version %d)\n",
@@ -6826,6 +7411,10 @@ __attribute__((constructor)) static void vkskeleton_init(void)
     studio_fast_enabled = !(e && !strcmp(e, "0"));
     e = getenv("VKSKELETON_RENDER_THREAD");
     render_thread_enabled = !(e && !strcmp(e, "0")); /* on unless =0 */
+    e = getenv("VKSKELETON_WORLD_BATCH");
+    world_batch_enabled = !(e && !strcmp(e, "0")); /* on unless =0 */
+    e = getenv("VKSKELETON_SHADER_SPEC");
+    shader_spec_enabled = !(e && !strcmp(e, "0")); /* on unless =0 */
     e = getenv("VKSKELETON_GL_PASSTHROUGH");
     skip_gl_draws = !(e && *e && strcmp(e, "0"));
     e = getenv("VKSKELETON_DEBUG");

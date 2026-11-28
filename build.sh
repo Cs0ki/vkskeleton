@@ -1,23 +1,43 @@
 #!/usr/bin/env bash
 # Build build/vkskeleton.so (32-bit, for Sven Co-op's 32-bit engine).
 #
-# Needs: gcc + binutils with -m32 support, python3, Vulkan and X11 headers
-# (libvulkan-dev, libx11-dev), and the 32-bit runtime libraries libc6:i386
-# and libx11-6:i386.  Optional: spirv-val (spirv-tools) to validate the
-# generated shaders.  No shader compiler is needed: tools/gen_shaders.py
-# emits the SPIR-V directly.
+# The build auto-detects 32-bit libc/libm/libX11 by checking the ELF class of
+# the usual multilib directories, so it works on Arch/CachyOS (/usr/lib32),
+# Debian/Ubuntu (/usr/lib/i386-linux-gnu), Fedora/openSUSE (/usr/lib) and with
+# custom sysroots.  See README.md for per-distro package names.
+#
+# Needs: a C compiler with -m32 support, python3, Vulkan and X11 headers.
+# Optional: spirv-val (spirv-tools) validates the generated SPIR-V.
+# No shader compiler is needed: tools/gen_shaders.py emits SPIR-V directly.
+#
+# Overrides: CC, PYTHON, CFLAGS, LDFLAGS, VKSKELETON_LIBDIR (colon-separated).
 set -euo pipefail
 cd "$(dirname "$0")"
 
+PYTHON="${PYTHON:-python3}"
+CC="${CC:-gcc}"
+
+fail() {
+    printf 'build.sh: %s\n' "$*" >&2
+    exit 1
+}
+
+command -v "$PYTHON" >/dev/null 2>&1 || fail "python3 not found (set PYTHON=...)"
+command -v "$CC" >/dev/null 2>&1 || fail "C compiler not found (set CC=...)"
+
 mkdir -p build
-python3 tools/gen_shaders.py src/shaders_spirv.h
+rm -f build/vkskeleton.o build/vkskeleton.so
+
+"$PYTHON" tools/gen_shaders.py src/shaders_spirv.h
 
 if command -v spirv-val >/dev/null 2>&1; then
     tmp="$(mktemp -d)"
     trap 'rm -rf "$tmp"' EXIT
-    python3 - "$tmp" <<'PY'
-import re, sys
+    "$PYTHON" - "$tmp" <<'PY'
+import re
+import sys
 from pathlib import Path
+
 text = Path("src/shaders_spirv.h").read_text()
 for name in ("vk_vertex_spirv", "vk_fragment_spirv", "vk_skin_vertex_spirv"):
     body = re.search(r"static const uint32_t " + name + r"\[\] = \{(.*?)\};",
@@ -34,15 +54,52 @@ else
     echo "SPIR-V validation: skipped (spirv-val not installed)"
 fi
 
-# src/compat: minimal 32-bit glibc header shims, so the 64-bit host headers
-# can be used for the -m32 build without installing gcc-multilib headers.
-# SSE2 instead of the i386 default x87 FPU (perf: x87 float copies dominated
-# the per-vertex path).
-gcc -m32 -O3 -msse2 -mfpmath=sse -fPIC -Wall -Wno-missing-braces \
-    -Isrc -Isrc/compat -I/usr/include/x86_64-linux-gnu \
+if ! printf 'int main(void){return 0;}\n' \
+        | "$CC" -m32 -x c -c -o /dev/null - >/dev/null 2>&1; then
+    fail "$CC cannot compile -m32; install 32-bit multilib headers/libs"
+fi
+
+libs="$(CC="$CC" "$PYTHON" tools/find_32bit_libs.py)" || exit 1
+mapfile -t LIBS <<< "$libs"
+[[ ${#LIBS[@]} -eq 3 ]] || fail "could not resolve the 32-bit runtime libraries"
+
+# src/compat holds minimal 32-bit glibc header shims.  It must stay before
+# the system include dirs so, for example, its bits/wordsize.h wins.
+INCLUDES=(-Isrc -Isrc/compat)
+SYS_INCLUDES=()
+have_vulkan=0
+have_x11=0
+for d in /usr/include/x86_64-linux-gnu /usr/include/i386-linux-gnu \
+         /usr/local/include /usr/include; do
+    [[ -d "$d" ]] || continue
+    SYS_INCLUDES+=("-I$d")
+    [[ -f "$d/vulkan/vulkan.h" ]] && have_vulkan=1
+    [[ -f "$d/X11/Xlib.h" ]] && have_x11=1
+done
+INCLUDES+=("${SYS_INCLUDES[@]}")
+if (( !have_vulkan || !have_x11 )); then
+    fail "missing Vulkan or X11 headers; see README.md for distro packages"
+fi
+
+# SSE2 avoids the x87 float copies that dominated the old per-vertex path.
+# -mfpmath=sse is GCC-specific; clang enables the same codegen with -msse2.
+FLAGS=(-m32 -O3 -fPIC -fno-stack-protector -Wall -Wno-missing-braces)
+if "$CC" --version 2>/dev/null | head -n 1 | grep -qi clang; then
+    FLAGS+=(-msse2)
+else
+    FLAGS+=(-msse2 -mfpmath=sse)
+fi
+read -r -a USER_CFLAGS <<< "${CFLAGS:-}"
+read -r -a USER_LDFLAGS <<< "${LDFLAGS:-}"
+
+"$CC" "${FLAGS[@]}" "${INCLUDES[@]}" "${USER_CFLAGS[@]}" \
     -c src/vkskeleton.c -o build/vkskeleton.o
-ld -m elf_i386 -shared -o build/vkskeleton.so build/vkskeleton.o \
-    /usr/lib/i386-linux-gnu/libc.so.6 \
-    /usr/lib/i386-linux-gnu/libm.so.6 \
-    /usr/lib/i386-linux-gnu/libX11.so.6
+
+# -nostdlib: the versioned 32-bit libraries above provide everything, so no
+# 32-bit -dev symlinks are required.  -z defs catches missing symbols here
+# instead of at LD_PRELOAD time.
+"$CC" -m32 -nostdlib -shared -Wl,-z,defs "${USER_LDFLAGS[@]}" \
+    -o build/vkskeleton.so build/vkskeleton.o "${LIBS[@]}"
+
+printf 'linked against: %s\n' "${LIBS[*]}"
 echo "built: $(pwd)/build/vkskeleton.so"
