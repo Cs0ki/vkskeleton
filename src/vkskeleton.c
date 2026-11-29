@@ -209,7 +209,15 @@ typedef struct {
 #define SKIN_UBO_SLOT_BYTES (4u << 20)
 #define SKIN_DRAW_BYTES ((4 + 128 * 6) * 16)      /* gen_shaders.py SKIN_DRAW_VEC4 */
 #define SKIN_LUT_BYTES (((1025 + 3) / 4) * 16)    /* LIGHT_SLOTS, 4 per vec4 */
-#define PKEY_SKIN (1u << 23)                      /* pipeline: skinned vertex shader */
+#define PKEY_DEPTH_TEST   (1u << 2)
+#define PKEY_DEPTH_WRITE  (1u << 3)
+#define PKEY_COLOR_WRITE  (1u << 4)
+#define PKEY_STENCIL_TEST (1u << 5)
+#define PKEY_DEPTH_BIAS   (1u << 21)
+#define PKEY_HUD_ALPHA    (1u << 22)
+#define PKEY_SKIN         (1u << 23)              /* pipeline: skinned vertex shader */
+#define PKEY_TEX2         (1u << 24)              /* fragment: sample unit 1 lightmap */
+#define PKEY_ALPHA_TEST   (1u << 25)              /* fragment: run GL_ALPHA_TEST */
 static VkBuffer skin_vb, skin_ib, skin_ubo;
 static VkDeviceMemory skin_vb_mem, skin_ib_mem, skin_ubo_mem;
 static void *skin_vb_map, *skin_ib_map, *skin_ubo_map;
@@ -329,14 +337,13 @@ typedef struct {
     int valid;
     uint32_t last_used_serial; /* frame serial that last sampled it */
     uint8_t copy_target;       /* debug: receives glCopyTexSubImage2D */
-    uint32_t generation;       /* incremented when the GL id is deleted */
 } vk_texture_t;
 
 /* Per-frame vertex budget.  Model-heavy views (crimecity2: ~49k model
  * polys) overflowed the old 262144 limit, and since GoldSrc draws world,
  * then entities, then HUD, the overflow silently dropped models, brush
- * entities and the HUD.  ~68 bytes/vertex: 51 MiB CPU copy + 2 slots of
- * host-visible vertex buffer. */
+ * entities and the HUD.  52 bytes/vertex: 2 slots of host-visible vertex
+ * buffer. */
 #define FRAME_MAX_VERTICES 786432
 static int logged_frame_overflow;
 static void logf_msg(const char *fmt, ...);
@@ -372,20 +379,16 @@ typedef struct {
 } frame_batch_t;
 
 /* Opaque world brushes (GL_POLYGON) are collected per texture/state bucket
- * for the whole world pass, then flushed as one Vulkan draw per bucket.  This
- * is the interposer's equivalent of a static world VBO: the engine still
- * issues the same GL calls, but command recording and binds scale with the
- * number of texture chains rather than with the number of faces. */
+ * for a run of consecutive world draws, then flushed as one indexed Vulkan
+ * draw per bucket.  Command recording and state binds scale with the number
+ * of texture chains rather than with the number of brush faces. */
 #define MAX_WORLD_BUCKETS 4096
 #define WORLD_BUCKET_HASH_SIZE 8192
 typedef struct {
-    uint32_t key_hash;
     uint32_t next;              /* hash chain, stored as index + 1 */
-    uint32_t first, count;      /* index range after flush */
-    uint32_t tex, tex2;         /* resolved texture slots at flush time */
-    uint32_t gen0, gen1;        /* GL texture generations in the key */
-    uint32_t mat, pkey, sref;
-    float bias_s, bias_c;
+    uint32_t count;             /* number of indices staged in this bucket */
+    uint32_t tex, tex2;         /* resolved texture slots */
+    uint32_t mat, pkey;
 } world_bucket_t;
 typedef struct {
     uint32_t bucket;
@@ -425,28 +428,14 @@ static unsigned world_staged_tris;
 static unsigned world_staged_draws;
 static int world_batch_enabled = 1;
 static int shader_spec_enabled = 1;
+static void flush_world_batches(void);
 
 static vk_texture_t vk_textures[MAX_VK_TEXTURES];
-static uint32_t texture_generation_counter;
 static int free_texture_slots[MAX_VK_TEXTURES];
 static int free_texture_slot_count;
 static int vk_texture_count = 1; /* slot 0 is the default white texture */
 
-typedef struct {
-    float x, y, z;
-    float u, v;
-    float r, g, b, a;
-    float alpha_ref;
-    float alpha_func;
-    float u2, v2;
-    uint32_t tex;
-    uint32_t tex2;
-    uint8_t blend;
-    uint8_t replace;
-    uint8_t depth;
-} im_vertex_t;
-
-static im_vertex_t im_vertices[IMMEDIATE_MAX_VERTICES];
+static vk_vertex_t im_vertices[IMMEDIATE_MAX_VERTICES];
 static size_t im_vertex_count;
 static GLenum im_mode;
 static int im_active;
@@ -550,10 +539,6 @@ static unsigned state_serial = 1;     /* texture/blend/depth/stencil/... */
  * all tracked state into GL before anything really draws through it. */
 static int gl_out_of_sync;
 static unsigned studio_draw_calls; /* StudioDrawPoints calls this frame */
-/* Model fast-path validation: while on, push_im_vertex() records every
- * vertex the engine's own StudioDrawPoints emits (x y z u v r g b a slot). */
-#define STUDIO_CAP_MAX 32768
-static int studio_capture_on;
 static unsigned studio_fast_calls; /* draws taken by the fast path */
 /* why draws were not eligible (counts per log period) */
 enum { SF_NOSUB, SF_GLPATH, SF_BLEND, SF_INPUT, SF_FACEFLAGS, SF_ENTITY, SF_RENDER, SF_TEXHDR,
@@ -563,8 +548,6 @@ static const char *sf_names[SF_REASONS] = {
     "texflags", "bones", "tricmd", "unlearned"};
 static unsigned sf_count[SF_REASONS];
 #define SF_FAIL(r) do { sf_count[r]++; return -1; } while (0)
-static unsigned studio_cap_n;
-static float studio_cap[STUDIO_CAP_MAX][10];
 static double studio_ns;           /* time inside StudioDrawPoints, this period */
 
 static double now_ns(void)
@@ -591,9 +574,6 @@ static int polygon_offset_enabled;  /* GL_POLYGON_OFFSET_FILL */
 static int clip0_enabled;           /* GL_CLIP_PLANE0 */
 static float clip0_eye[4];          /* plane in eye space (GL semantics) */
 static float poly_offset_factor, poly_offset_units;
-static float cur_draw_bias_s, cur_draw_bias_c; /* depth bias of the draw */
-static uint32_t cur_draw_pkey;  /* pipeline key of the current draw */
-static uint32_t cur_draw_sref;  /* stencil reference of the current draw */
 static float depth_range_near = 0.0f, depth_range_far = 1.0f;
 static GLint color_array_size = 4;
 static GLenum color_array_type = GL_FLOAT;
@@ -1200,6 +1180,7 @@ static void wait_texture_idle(const vk_texture_t *tex)
 
 static void destroy_texture_image(vk_texture_t *tex)
 {
+    flush_world_batches();
     if (render_thread_enabled)
         render_thread_wait_idle();
     state_serial++;
@@ -1219,7 +1200,6 @@ static void destroy_texture_image(vk_texture_t *tex)
         tex->memory = VK_NULL_HANDLE;
     }
     tex->valid = 0;
-    tex->generation = ++texture_generation_counter;
 }
 
 static vk_texture_t *get_texture_slot(GLuint gl_id, int create)
@@ -1243,7 +1223,6 @@ static vk_texture_t *get_texture_slot(GLuint gl_id, int create)
         keep = vk_textures[i].desc_set; /* pool sets are never freed */
         memset(&vk_textures[i], 0, sizeof(vk_textures[i]));
         vk_textures[i].desc_set = keep;
-        vk_textures[i].generation = ++texture_generation_counter;
         vk_textures[i].gl_id = gl_id;
         if (gl_id < TEXTURE_GL_ID_MAX)
             texture_slot_by_gl[gl_id] = i + 1;
@@ -1263,7 +1242,6 @@ static vk_texture_t *get_texture_slot(GLuint gl_id, int create)
 
     i = vk_texture_count++;
     memset(&vk_textures[i], 0, sizeof(vk_textures[i]));
-    vk_textures[i].generation = ++texture_generation_counter;
     vk_textures[i].gl_id = gl_id;
     if (gl_id < TEXTURE_GL_ID_MAX)
         texture_slot_by_gl[gl_id] = i + 1;
@@ -1272,20 +1250,15 @@ static vk_texture_t *get_texture_slot(GLuint gl_id, int create)
 
 static VkSampler sampler_for_texture(const vk_texture_t *tex)
 {
+    int nearest, clamp;
+
     if (!tex)
         return texture_sampler;
-    if (tex->min_filter || tex->mag_filter) {
-        if (tex->min_filter && tex->mag_filter) {
-            return tex->wrap_s || tex->wrap_t ? sampler_nearest_clamp
-                                              : sampler_nearest_repeat;
-        }
-    } else if (tex->wrap_s || tex->wrap_t) {
-        return sampler_linear_clamp;
-    }
-    if (tex->min_filter || tex->mag_filter)
-        return tex->wrap_s || tex->wrap_t ? sampler_nearest_clamp
-                                          : sampler_nearest_repeat;
-    return texture_sampler;
+    nearest = tex->min_filter || tex->mag_filter;
+    clamp = tex->wrap_s || tex->wrap_t;
+    if (nearest)
+        return clamp ? sampler_nearest_clamp : sampler_nearest_repeat;
+    return clamp ? sampler_linear_clamp : texture_sampler;
 }
 
 static void refresh_texture_descriptor(vk_texture_t *tex)
@@ -1313,12 +1286,8 @@ static void refresh_texture_descriptor(vk_texture_t *tex)
 
 static int blend_mode_from_state(void)
 {
-    if (!blend_enabled || cur_blend_src == GL_ONE || cur_blend_dst == GL_ZERO) {
-        if (cur_blend_src == GL_ONE && cur_blend_dst == GL_ZERO)
-            return BLEND_OPAQUE;
-        if (!blend_enabled)
-            return BLEND_OPAQUE;
-    }
+    if (!blend_enabled)
+        return BLEND_OPAQUE;
     if (cur_blend_src == GL_SRC_ALPHA && cur_blend_dst == GL_ONE_MINUS_SRC_ALPHA)
         return BLEND_ALPHA;
     if (cur_blend_src == GL_SRC_ALPHA && cur_blend_dst == GL_ONE)
@@ -2808,28 +2777,25 @@ static uint32_t gl_stencil_op_to_vk(GLenum op)
     }
 }
 
-#define PKEY_HUD_ALPHA (1u << 22) /* HUD target alpha, see create_pipeline_for_key */
 /* Fragment shader specialization: skip the lightmap sample and/or the alpha
  * test.  Skinned meshes always keep alpha testing (texture flags can enable
  * masking independently of the engine's GL state). */
-#define PKEY_TEX2 (1u << 24)
-#define PKEY_ALPHA_TEST (1u << 25)
 static uint32_t pipeline_key(int blend)
 {
     uint32_t k = (uint32_t)blend & 3u;
 
     if (depth_test_enabled) {
-        k |= 1u << 2;
+        k |= PKEY_DEPTH_TEST;
         if (depth_write_enabled)
-            k |= 1u << 3;
+            k |= PKEY_DEPTH_WRITE;
         k |= ((uint32_t)(gl_depth_func - 0x200) & 7u) << 18;
     }
     if (!color_mask_off)
-        k |= 1u << 4;
+        k |= PKEY_COLOR_WRITE;
     if (depth_test_enabled && polygon_offset_enabled)
-        k |= 1u << 21;
+        k |= PKEY_DEPTH_BIAS;
     if (stencil_test_enabled) {
-        k |= 1u << 5;
+        k |= PKEY_STENCIL_TEST;
         k |= ((uint32_t)(st_func - 0x200) & 7u) << 6;
         k |= gl_stencil_op_to_vk(st_sfail) << 9;
         k |= gl_stencil_op_to_vk(st_zfail) << 12;
@@ -2942,11 +2908,11 @@ static VkPipeline create_pipeline_for_key(uint32_t k)
     /* glPolygonOffset: GL "units" and "factor" correspond to Vulkan's
      * constant and slope factors (both scaled by the minimum resolvable
      * depth difference); values are dynamic state per batch. */
-    prs.depthBiasEnable = (k & (1u << 21)) ? VK_TRUE : VK_FALSE;
+    prs.depthBiasEnable = (k & PKEY_DEPTH_BIAS) ? VK_TRUE : VK_FALSE;
     pms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
     pms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
 
-    if (k & (1u << 4))
+    if (k & PKEY_COLOR_WRITE)
         cba.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
                              VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
     if (blend != BLEND_OPAQUE) {
@@ -2972,10 +2938,10 @@ static VkPipeline create_pipeline_for_key(uint32_t k)
     cbs.pAttachments = &cba;
 
     dss.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
-    dss.depthTestEnable = (k & (1u << 2)) ? VK_TRUE : VK_FALSE;
-    dss.depthWriteEnable = (k & (1u << 3)) ? VK_TRUE : VK_FALSE;
+    dss.depthTestEnable = (k & PKEY_DEPTH_TEST) ? VK_TRUE : VK_FALSE;
+    dss.depthWriteEnable = (k & PKEY_DEPTH_WRITE) ? VK_TRUE : VK_FALSE;
     dss.depthCompareOp = (VkCompareOp)((k >> 18) & 7u);
-    if (k & (1u << 5)) {
+    if (k & PKEY_STENCIL_TEST) {
         dss.stencilTestEnable = VK_TRUE;
         so.compareOp = (VkCompareOp)((k >> 6) & 7u);
         so.failOp = (VkStencilOp)((k >> 9) & 7u);
@@ -3636,10 +3602,10 @@ static void replay_cmds(VkCommandBuffer cb)
                                         pipe);
                     last_pipe = pipe;
                 }
-                if (b->pkey & (1u << 5))
+                if (b->pkey & PKEY_STENCIL_TEST)
                     p_vkCmdSetStencilReference(cb, VK_STENCIL_FACE_FRONT_AND_BACK,
                                                b->sref & 0xffu);
-                if (b->pkey & (1u << 21))
+                if (b->pkey & PKEY_DEPTH_BIAS)
                     p_vkCmdSetDepthBias(cb, b->bias_c, 0.0f, b->bias_s);
                 if (sets[0] != last_set0 || sets[1] != last_set1) {
                     p_vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS,
@@ -3751,11 +3717,39 @@ static int end_frame_present(void)
     return 1;
 }
 
-/* ---------- immediate-mode to triangle-list conversion ---------- */
+/* ---------- immediate-mode and brush batching ---------- */
 
+/* Resolved fixed-function state for the current draw (constant between
+ * glBegin and glEnd). */
+static struct {
+    uint32_t tex, tex2;
+    uint32_t pkey, sref;
+    float bias_s, bias_c;
+    float scale;
+    int replace;
+    int world_stageable;
+    float alpha_ref, alpha_func;
+} ds;
 
-/* Sutherland-Hodgman clipping in homogeneous clip space.  Plane 0 is the
- * GL near plane (cz + cw >= 0), plane 1 is the far plane (cw - cz >= 0). */
+static frame_batch_t *cur_batch;
+
+static void reset_world_batches(void)
+{
+    world_tri_count = 0;
+    world_bucket_count = 0;
+    memset(world_bucket_heads, 0, sizeof(world_bucket_heads));
+}
+
+static void reset_frame_state(void)
+{
+    frame_vertex_count = 0;
+    frame_index_count = 0;
+    frame_batch_count = 0;
+    frame_cmd_count = 0;
+    frame_mat_count = 0;
+    reset_world_batches();
+    frame_epoch++;
+}
 
 /* First geometry of a frame: wait until the GPU is done with this slot's
  * vertex region (frame submitted FRAMES_IN_FLIGHT frames ago). */
@@ -3778,15 +3772,7 @@ static int frame_slot_begin(void)
                                      (size_t)cur_frame * FRAME_VERTEX_BYTES);
     frame_indices = (uint32_t *)((char *)index_map +
                                  (size_t)cur_frame * FRAME_INDEX_BYTES);
-    frame_vertex_count = 0;
-    frame_index_count = 0;
-    frame_batch_count = 0;
-    frame_cmd_count = 0;
-    frame_mat_count = 0;
-    world_bucket_count = 0;
-    world_tri_count = 0;
-    memset(world_bucket_heads, 0, sizeof(world_bucket_heads));
-    frame_epoch++;
+    reset_frame_state();
     skin_ubo_used = 0;
     skin_lut_done = 0;
     if (skin_reset_pending)
@@ -3795,38 +3781,42 @@ static int frame_slot_begin(void)
     return 1;
 }
 
-/* Account 3 just-written vertices to the current batch. */
-static void batch_add_tri(const im_vertex_t *s)
+/* Extend the trailing draw batch if its state matches and its indices are
+ * contiguous with frame_index_count; otherwise start a new batch. */
+static frame_batch_t *acquire_draw_batch(uint32_t tex, uint32_t tex2,
+                                         uint32_t mat, uint32_t pkey,
+                                         uint32_t sref, float bias_s,
+                                         float bias_c)
 {
     frame_batch_t *b = frame_batch_count ? &frame_batches[frame_batch_count - 1]
                                          : NULL;
-    if (b && b->tex == s->tex && b->tex2 == s->tex2 &&
-        b->pkey == cur_draw_pkey && b->sref == cur_draw_sref &&
-        b->bias_s == cur_draw_bias_s && b->bias_c == cur_draw_bias_c &&
-        b->mat == cur_draw_mat &&
+    if (b && b->tex == tex && b->tex2 == tex2 && b->mat == mat &&
+        b->pkey == pkey && b->sref == sref && b->bias_s == bias_s &&
+        b->bias_c == bias_c && b->skin_ubo == 0 &&
         b->first + b->count == frame_index_count && frame_cmd_count &&
         frame_cmds[frame_cmd_count - 1].type == FCMD_DRAW &&
-        frame_cmds[frame_cmd_count - 1].a == frame_batch_count - 1) {
-        b->count += 3;
-    } else if (frame_batch_count < MAX_FRAME_BATCHES &&
-               frame_cmd_count < MAX_FRAME_CMDS) {
-        frame_cmds[frame_cmd_count].type = FCMD_DRAW;
-        frame_cmds[frame_cmd_count].a = frame_batch_count;
-        frame_cmd_count++;
-        b = &frame_batches[frame_batch_count++];
-        b->first = (uint32_t)frame_index_count;
-        b->count = 3;
-        b->tex = s->tex;
-        b->tex2 = s->tex2;
-        b->pkey = cur_draw_pkey;
-        b->sref = cur_draw_sref;
-        b->bias_s = cur_draw_bias_s;
-        b->bias_c = cur_draw_bias_c;
-        b->mat = cur_draw_mat;
-    } else {
-        return; /* batch table full: drop (logged as overflow) */
+        frame_cmds[frame_cmd_count - 1].a == frame_batch_count - 1)
+        return b;
+    if (frame_batch_count >= MAX_FRAME_BATCHES ||
+        frame_cmd_count >= MAX_FRAME_CMDS) {
+        note_frame_overflow();
+        return NULL;
     }
-    frame_index_count += 3;
+    frame_cmds[frame_cmd_count].type = FCMD_DRAW;
+    frame_cmds[frame_cmd_count].a = frame_batch_count;
+    frame_cmd_count++;
+    b = &frame_batches[frame_batch_count++];
+    b->first = (uint32_t)frame_index_count;
+    b->count = 0;
+    b->tex = tex;
+    b->tex2 = tex2;
+    b->mat = mat;
+    b->pkey = pkey;
+    b->sref = sref;
+    b->bias_s = bias_s;
+    b->bias_c = bias_c;
+    b->skin_ubo = 0;
+    return b;
 }
 
 static uint32_t hash_fnv32(const void *data, size_t n, uint32_t h)
@@ -3840,75 +3830,57 @@ static uint32_t hash_fnv32(const void *data, size_t n, uint32_t h)
     return h;
 }
 
-/* Find or create the bucket for one world texture/state chain.  Texture GL
- * ids and generations are part of the key: two slots can be recycled for
- * different textures between frames, while a texture's descriptor set can
- * change without changing its GL id. */
-static uint32_t world_bucket_lookup(uint32_t tex, uint32_t tex2)
+/* Find or create the bucket for the current world brush's texture/state
+ * chain.  Only depth-writing opaque brushes without stencil or depth bias are
+ * staged, so (tex, tex2, mat, pkey) uniquely identifies the chain. */
+static uint32_t world_bucket_lookup(void)
 {
-    struct {
-        uint32_t tex, tex2, gen0, gen1;
-        uint32_t mat, pkey, sref;
-        float bias_s, bias_c;
-    } key;
     uint32_t h, idx, i;
     world_bucket_t *b;
 
-    key.tex = tex;
-    key.tex2 = tex2;
-    key.gen0 = tex < (uint32_t)vk_texture_count ? vk_textures[tex].generation : 0;
-    key.gen1 = tex2 < (uint32_t)vk_texture_count ? vk_textures[tex2].generation : 0;
-    key.mat = cur_draw_mat;
-    key.pkey = cur_draw_pkey;
-    key.sref = cur_draw_sref;
-    key.bias_s = cur_draw_bias_s;
-    key.bias_c = cur_draw_bias_c;
-    h = hash_fnv32(&key, sizeof(key), 2166136261u);
-    idx = h & (WORLD_BUCKET_HASH_SIZE - 1);
+    if (world_bucket_count >= MAX_WORLD_BUCKETS)
+        flush_world_batches();
+    h = ds.tex * 2654435761u ^ ds.tex2 * 2246822519u ^
+        cur_draw_mat * 3266489917u ^ ds.pkey * 668265263u;
+    idx = (h ^ (h >> 16)) & (WORLD_BUCKET_HASH_SIZE - 1);
     for (i = world_bucket_heads[idx]; i; i = world_buckets[i - 1].next) {
         b = &world_buckets[i - 1];
-        if (b->key_hash == h && b->tex == tex && b->tex2 == tex2 &&
-            b->gen0 == key.gen0 && b->gen1 == key.gen1 &&
-            b->mat == key.mat && b->pkey == key.pkey &&
-            b->sref == key.sref && b->bias_s == key.bias_s &&
-            b->bias_c == key.bias_c)
+        if (b->tex == ds.tex && b->tex2 == ds.tex2 &&
+            b->mat == cur_draw_mat && b->pkey == ds.pkey)
             return i - 1;
     }
-    if (world_bucket_count >= MAX_WORLD_BUCKETS)
-        return ~0u;
     b = &world_buckets[world_bucket_count];
-    memset(b, 0, sizeof(*b));
-    b->key_hash = h;
-    b->tex = tex;
-    b->tex2 = tex2;
-    b->gen0 = key.gen0;
-    b->gen1 = key.gen1;
-    b->mat = key.mat;
-    b->pkey = key.pkey;
-    b->sref = key.sref;
-    b->bias_s = key.bias_s;
-    b->bias_c = key.bias_c;
     b->next = world_bucket_heads[idx];
+    b->count = 0;
+    b->tex = ds.tex;
+    b->tex2 = ds.tex2;
+    b->mat = cur_draw_mat;
+    b->pkey = ds.pkey;
     world_bucket_heads[idx] = world_bucket_count + 1;
     world_staged_batches++;
     return world_bucket_count++;
 }
 
-static void world_stage_tri(uint32_t bucket, size_t ia, size_t ib, size_t ic)
+static void world_stage_polygon(void)
 {
-    world_tri_t *t;
+    size_t tris = im_vertex_count - 2, i;
+    uint32_t bucket;
 
-    if (bucket == ~0u || world_tri_count >= FRAME_MAX_INDICES / 3) {
+    if (world_tri_count + tris > FRAME_MAX_INDICES / 3) {
         note_frame_overflow();
         return;
     }
-    t = &world_tris[world_tri_count++];
-    t->bucket = bucket;
-    t->a = cur_draw_base + (uint32_t)ia;
-    t->b = cur_draw_base + (uint32_t)ib;
-    t->c = cur_draw_base + (uint32_t)ic;
-    world_buckets[bucket].count += 3;
-    world_staged_tris++;
+    bucket = world_bucket_lookup();
+    for (i = 2; i < im_vertex_count; i++) {
+        world_tri_t *t = &world_tris[world_tri_count++];
+        t->bucket = bucket;
+        t->a = cur_draw_base;
+        t->b = cur_draw_base + (uint32_t)(i - 1);
+        t->c = cur_draw_base + (uint32_t)i;
+    }
+    world_buckets[bucket].count += (uint32_t)tris * 3;
+    world_staged_tris += (unsigned)tris;
+    world_staged_draws++;
 }
 
 /* Emit the staged world pass: one index range and one Vulkan draw per chain.
@@ -3922,15 +3894,15 @@ static void flush_world_batches(void)
     if (!world_tri_count)
         return;
     total = (uint32_t)world_tri_count * 3;
-    if ((size_t)frame_index_count + total > FRAME_MAX_INDICES ||
+    if (frame_index_count + total > FRAME_MAX_INDICES ||
         frame_batch_count + world_bucket_count > MAX_FRAME_BATCHES ||
         frame_cmd_count + world_bucket_count > MAX_FRAME_CMDS) {
         note_frame_overflow();
-        goto done;
+        reset_world_batches();
+        return;
     }
     next = (uint32_t)frame_index_count;
     for (i = 0; i < world_bucket_count; i++) {
-        world_buckets[i].first = next;
         world_bucket_cursor[i] = next;
         next += world_buckets[i].count;
     }
@@ -3944,31 +3916,15 @@ static void flush_world_batches(void)
     }
     for (i = 0; i < world_bucket_count; i++) {
         const world_bucket_t *b = &world_buckets[i];
-        frame_batch_t *fb = &frame_batches[frame_batch_count];
-
-        frame_cmds[frame_cmd_count].type = FCMD_DRAW;
-        frame_cmds[frame_cmd_count].a = frame_batch_count;
-        frame_cmd_count++;
-        memset(fb, 0, sizeof(*fb));
-        fb->first = b->first;
-        fb->count = b->count;
-        fb->tex = b->tex;
-        fb->tex2 = b->tex2;
-        fb->mat = b->mat;
-        fb->pkey = b->pkey;
-        fb->sref = b->sref;
-        fb->bias_s = b->bias_s;
-        fb->bias_c = b->bias_c;
-        frame_batch_count++;
+        frame_batch_t *fb = acquire_draw_batch(b->tex, b->tex2, b->mat,
+                                               b->pkey, 0, 0.0f, 0.0f);
+        if (!fb)
+            break;
+        fb->count += b->count;
+        frame_index_count += b->count;
     }
-    frame_index_count += total;
-done:
-    world_tri_count = 0;
-    world_bucket_count = 0;
-    memset(world_bucket_heads, 0, sizeof(world_bucket_heads));
+    reset_world_batches();
 }
-
-static int world_polygon_stageable(void);
 
 /* GL clip space -> Vulkan clip space, folded into the draw's matrix:
  *   y' = -y                      (GL origin bottom-left, Vulkan top-left)
@@ -3976,7 +3932,6 @@ static int world_polygon_stageable(void);
  *                                 inside Vulkan's [0,w])
  * Returns a per-frame matrix index, reusing any identical matrix already
  * recorded this frame. */
-/* GL clip space -> Vulkan: flip Y, apply glDepthRange (z' = a*z + b*w). */
 static void fix_clip(const float *m, float a, float b, float *o)
 {
     int c;
@@ -4032,132 +3987,103 @@ static uint32_t frame_matrix_for_draw(void)
     }
 }
 
-/* im_vertex_t starts with exactly vk_vertex_t's fields, in the same order,
- * so a pending vertex becomes a GPU vertex with one block copy (no
- * field-by-field float loads/stores). */
-_Static_assert(offsetof(im_vertex_t, x) == offsetof(vk_vertex_t, x) &&
-               offsetof(im_vertex_t, u) == offsetof(vk_vertex_t, u) &&
-               offsetof(im_vertex_t, r) == offsetof(vk_vertex_t, r) &&
-               offsetof(im_vertex_t, alpha_ref) == offsetof(vk_vertex_t, alpha_ref) &&
-               offsetof(im_vertex_t, alpha_func) == offsetof(vk_vertex_t, alpha_func) &&
-               offsetof(im_vertex_t, u2) == offsetof(vk_vertex_t, u2) &&
-               offsetof(im_vertex_t, v2) == offsetof(vk_vertex_t, v2) &&
-               sizeof(vk_vertex_t) == offsetof(im_vertex_t, v2) + sizeof(float),
-               "im_vertex_t must begin with vk_vertex_t's layout");
-
 /* ia, ib, ic index im_vertices[].  No CPU transform or clipping: the vertex
  * shader applies the draw's matrix and the GPU clips and divides. */
 static void emit_tri(size_t ia, size_t ib, size_t ic)
 {
     uint32_t *dst;
 
-    if (frame_index_count + 3 > FRAME_MAX_INDICES ||
-        frame_batch_count >= MAX_FRAME_BATCHES) {
+    if (frame_index_count + 3 > FRAME_MAX_INDICES) {
         note_frame_overflow();
         return;
     }
-    /* the draw's vertices were already copied once (append_geometry) */
+    if (!cur_batch) {
+        cur_batch = acquire_draw_batch(ds.tex, ds.tex2, cur_draw_mat, ds.pkey,
+                                       ds.sref, ds.bias_s, ds.bias_c);
+        if (!cur_batch)
+            return;
+    }
     dst = &frame_indices[frame_index_count];
     dst[0] = cur_draw_base + (uint32_t)ia;
     dst[1] = cur_draw_base + (uint32_t)ib;
     dst[2] = cur_draw_base + (uint32_t)ic;
-    batch_add_tri(&im_vertices[ia]);
+    frame_index_count += 3;
+    cur_batch->count += 3;
 }
 
 static int draw_matrix_ready(void);
 
-/* Everything except colour/texcoords is fixed between glBegin and glEnd (GL
- * forbids state changes there), so it is resolved once per draw instead of
- * per vertex. */
-static struct {
-    uint32_t tex, tex2;
-    float scale;
-    int replace;
-    uint8_t blend, depth;
-    float alpha_ref, alpha_func;
-} ds;
+/* Only depth-writing opaque brushes are reordered.  Blended, stencil,
+ * clipped, offset and depth-disabled polygons keep their exact GL order. */
+static int world_polygon_stageable(void)
+{
+    return ds.world_stageable && im_mode == GL_POLYGON;
+}
 
 static void append_geometry(void)
 {
+    int stage_world;
     size_t i;
 
-    if (!geometry_enabled)
-        return;
-    /* Staged world polygons must flush before anything that changes draw
-     * order: an offscreen pass, another primitive type, or a non-opaque
-     * brush. */
-    if (current_framebuffer != 0 || !world_polygon_stageable())
-        flush_world_batches();
-    if (current_framebuffer != 0) {
-        return;
-    }
-    if (!im_active || im_vertex_count < 3)
+    if (!geometry_enabled || current_framebuffer != 0 ||
+        !im_active || im_vertex_count < 3)
         return;
 
     if (color_mask_off && debug_enabled)
         dbg_event("draw colormask off (stencil-only) prim=0x%x n=%u st=%d "
                   "func=0x%x ref=%d", im_mode, (unsigned)im_vertex_count,
                   stencil_test_enabled, st_func, st_ref);
-    if (!frame_slot_begin())
-        return;
-    if (!draw_matrix_ready())
+    /* Staged world polygons must flush before another primitive type or a
+     * non-opaque brush changes draw order. */
+    stage_world = world_polygon_stageable();
+    if (!stage_world)
+        flush_world_batches();
+    if (!frame_slot_begin() || !draw_matrix_ready())
         return;
     if (frame_vertex_count + im_vertex_count > FRAME_MAX_VERTICES) {
         note_frame_overflow();
         return;
     }
-    /* im_vertex_t begins with vk_vertex_t's exact layout: one block copy per
-     * vertex into (write-combined) GPU-visible memory. */
+
     cur_draw_base = (uint32_t)frame_vertex_count;
-    for (i = 0; i < im_vertex_count; i++)
-        memcpy(&frame_vertices[frame_vertex_count + i], &im_vertices[i],
-               sizeof(vk_vertex_t));
+    memcpy(&frame_vertices[frame_vertex_count], im_vertices,
+           im_vertex_count * sizeof(vk_vertex_t));
     frame_vertex_count += im_vertex_count;
+
+    if (stage_world) {
+        world_stage_polygon();
+        return;
+    }
+
+    cur_batch = NULL;
     switch (im_mode) {
     case GL_TRIANGLES:
         for (i = 0; i + 2 < im_vertex_count; i += 3)
-            emit_tri(i, i + 1,
-                     i + 2);
+            emit_tri(i, i + 1, i + 2);
         break;
     case GL_TRIANGLE_STRIP:
         for (i = 2; i < im_vertex_count; i++) {
             if ((i & 1) == 0)
-                emit_tri(i - 2, i - 1,
-                         i);
+                emit_tri(i - 2, i - 1, i);
             else
-                emit_tri(i - 1, i - 2,
-                         i);
+                emit_tri(i - 1, i - 2, i);
         }
         break;
     case GL_TRIANGLE_FAN:
+    case GL_POLYGON:
         for (i = 2; i < im_vertex_count; i++)
             emit_tri(0, i - 1, i);
         break;
-    case GL_POLYGON:
-        if (world_polygon_stageable()) {
-            uint32_t bucket = world_bucket_lookup(ds.tex, ds.tex2);
-            for (i = 2; i < im_vertex_count; i++)
-                world_stage_tri(bucket, 0, i - 1, i);
-            world_staged_draws++;
-        } else {
-            for (i = 2; i < im_vertex_count; i++)
-                emit_tri(0, i - 1, i);
-        }
-        break;
     case GL_QUADS:
         for (i = 0; i + 3 < im_vertex_count; i += 4) {
-            emit_tri(i, i + 1,
-                     i + 2);
-            emit_tri(i, i + 2,
-                     i + 3);
+            emit_tri(i, i + 1, i + 2);
+            emit_tri(i, i + 2, i + 3);
         }
         break;
     case GL_QUAD_STRIP:
         for (i = 2; i + 1 < im_vertex_count; i += 2) {
-            emit_tri(i - 2, i - 1,
-                     i);
-            emit_tri(i - 1, i + 1,
-                     i);
+            emit_tri(i - 2, i - 1, i);
+            emit_tri(i - 1, i + 1, i);
         }
         break;
     default:
@@ -4174,25 +4100,24 @@ static void append_geometry(void)
  * Returns 0 (overflow logged) when the matrix table is full. */
 static int draw_matrix_ready(void)
 {
-    {
-        static unsigned done_xform, done_epoch;
-        if (done_xform != xform_serial || done_epoch != frame_epoch ||
-            cur_draw_mat == ~0u) {
-            mat_mul(&mat_mvp, &mat_proj, &mat_model);
-            cur_draw_mat = frame_matrix_for_draw();
-            if (mat_proj.m[11] < -0.5f && mat_proj.m[0] != 0.0f &&
-                mat_proj.m[5] != 0.0f) {
-                /* glFrustum: tangents of the left/right/down/up planes */
-                const float *m = mat_proj.m;
-                last_proj_tan[0] = (m[8] - 1.0f) / m[0];
-                last_proj_tan[1] = (m[8] + 1.0f) / m[0];
-                last_proj_tan[2] = (m[9] - 1.0f) / m[5];
-                last_proj_tan[3] = (m[9] + 1.0f) / m[5];
-                memcpy(last_persp_proj, m, sizeof(last_persp_proj));
-            }
-            done_xform = xform_serial;
-            done_epoch = frame_epoch;
+    static unsigned done_xform, done_epoch;
+
+    if (done_xform != xform_serial || done_epoch != frame_epoch ||
+        cur_draw_mat == ~0u) {
+        mat_mul(&mat_mvp, &mat_proj, &mat_model);
+        cur_draw_mat = frame_matrix_for_draw();
+        if (mat_proj.m[11] < -0.5f && mat_proj.m[0] != 0.0f &&
+            mat_proj.m[5] != 0.0f) {
+            /* glFrustum: tangents of the left/right/down/up planes */
+            const float *m = mat_proj.m;
+            last_proj_tan[0] = (m[8] - 1.0f) / m[0];
+            last_proj_tan[1] = (m[8] + 1.0f) / m[0];
+            last_proj_tan[2] = (m[9] - 1.0f) / m[5];
+            last_proj_tan[3] = (m[9] + 1.0f) / m[5];
+            memcpy(last_persp_proj, m, sizeof(last_persp_proj));
         }
+        done_xform = xform_serial;
+        done_epoch = frame_epoch;
     }
     if (cur_draw_mat == ~0u) {
         note_frame_overflow();
@@ -4201,72 +4126,69 @@ static int draw_matrix_ready(void)
     return 1;
 }
 
+static uint32_t resolve_unit_texture(int unit)
+{
+    vk_texture_t *tex;
+
+    if (!unit_tex_enabled[unit] || !unit_texture[unit])
+        return 0;
+    tex = get_texture_slot(unit_texture[unit], 0);
+    return (tex && tex->desc_set && tex->valid)
+               ? (uint32_t)(tex - vk_textures)
+               : 0;
+}
+
 static void compute_draw_state(void)
 {
     static unsigned done_serial;
-    vk_texture_t *tex;
+    int blend;
 
     if (done_serial == state_serial)
         return; /* nothing changed since the previous draw */
     done_serial = state_serial;
 
-    ds.tex = ds.tex2 = 0;
+    ds.tex = resolve_unit_texture(0);
+    ds.tex2 = resolve_unit_texture(1);
+    ds.replace = unit_tex_enabled[0] && unit_texture[0] &&
+                 unit_env_mode[0] == GL_REPLACE;
     ds.scale = 1.0f;
-    ds.replace = 0;
-    if (unit_tex_enabled[0] && unit_texture[0]) {
-        tex = get_texture_slot(unit_texture[0], 0);
-        if (tex && tex->desc_set && tex->valid)
-            ds.tex = (uint32_t)(tex - vk_textures);
-        ds.replace = unit_env_mode[0] == GL_REPLACE;
-        if (unit_env_mode[0] == GL_COMBINE_ENUM)
-            ds.scale *= unit_rgb_scale[0];
-    }
-    if (unit_tex_enabled[1] && unit_texture[1]) {
-        tex = get_texture_slot(unit_texture[1], 0);
-        if (tex && tex->desc_set && tex->valid)
-            ds.tex2 = (uint32_t)(tex - vk_textures);
-        if (unit_env_mode[1] == GL_COMBINE_ENUM)
-            ds.scale *= unit_rgb_scale[1];
-    }
-    ds.blend = (uint8_t)blend_mode_from_state();
-    ds.depth = depth_test_enabled ? 1 : 0;
+    if (unit_tex_enabled[0] && unit_texture[0] &&
+        unit_env_mode[0] == GL_COMBINE_ENUM)
+        ds.scale *= unit_rgb_scale[0];
+    if (unit_tex_enabled[1] && unit_texture[1] &&
+        unit_env_mode[1] == GL_COMBINE_ENUM)
+        ds.scale *= unit_rgb_scale[1];
+
+    blend = blend_mode_from_state();
     alpha_params_for_state(&ds.alpha_ref, &ds.alpha_func);
-    cur_draw_pkey = pipeline_key(ds.blend);
+    ds.pkey = pipeline_key(blend);
     if (shader_spec_enabled) {
         if (ds.tex2)
-            cur_draw_pkey |= PKEY_TEX2;
+            ds.pkey |= PKEY_TEX2;
         if (ds.alpha_ref >= 0.0f)
-            cur_draw_pkey |= PKEY_ALPHA_TEST;
+            ds.pkey |= PKEY_ALPHA_TEST;
     }
-    if (cur_draw_pkey & (1u << 21)) {
-        cur_draw_bias_s = poly_offset_factor;
-        cur_draw_bias_c = poly_offset_units;
+    if (ds.pkey & PKEY_DEPTH_BIAS) {
+        ds.bias_s = poly_offset_factor;
+        ds.bias_c = poly_offset_units;
     } else {
-        cur_draw_bias_s = cur_draw_bias_c = 0.0f;
+        ds.bias_s = ds.bias_c = 0.0f;
     }
-    cur_draw_sref = stencil_test_enabled ? (uint32_t)st_ref : 0u;
-}
-
-/* Only depth-writing opaque brushes are reordered.  Blended, stencil,
- * clipped, offset and depth-disabled polygons keep their exact GL order. */
-static int world_polygon_stageable(void)
-{
-    return world_batch_enabled && im_mode == GL_POLYGON &&
-           ds.blend == BLEND_OPAQUE && ds.depth && depth_write_enabled &&
-           !stencil_test_enabled && !color_mask_off && !clip0_enabled &&
-           !polygon_offset_enabled;
+    ds.sref = stencil_test_enabled ? (uint32_t)st_ref : 0u;
+    ds.world_stageable = world_batch_enabled && blend == BLEND_OPAQUE &&
+                         depth_test_enabled && depth_write_enabled &&
+                         !stencil_test_enabled && !color_mask_off &&
+                         !clip0_enabled && !polygon_offset_enabled;
 }
 
 static void push_im_vertex(float x, float y, float z)
 {
-    im_vertex_t *v;
-    uint32_t tex_slot = ds.tex;
+    vk_vertex_t *v;
     float scale = ds.scale;
     int replace = ds.replace;
 
-    if (!geometry_enabled)
-        return;
-    if (!im_active || im_vertex_count >= IMMEDIATE_MAX_VERTICES)
+    if (!geometry_enabled || !im_active ||
+        im_vertex_count >= IMMEDIATE_MAX_VERTICES)
         return;
     v = &im_vertices[im_vertex_count++];
     v->x = x;
@@ -4274,8 +4196,6 @@ static void push_im_vertex(float x, float y, float z)
     v->z = z;
     v->u = cur_u;
     v->v = cur_v;
-    v->u2 = cur_u2;
-    v->v2 = cur_v2;
     /* GL_REPLACE on unit 0 ignores the primary color.  RGB_SCALE of a
      * GL_COMBINE unit scales the modulated RGB; folding it into the vertex
      * color is equivalent because the shader output is a pure product. */
@@ -4283,19 +4203,10 @@ static void push_im_vertex(float x, float y, float z)
     v->g = (replace ? 1.0f : cur_color[1]) * scale;
     v->b = (replace ? 1.0f : cur_color[2]) * scale;
     v->a = replace ? 1.0f : cur_color[3];
-    v->tex = tex_slot;
-    v->tex2 = ds.tex2;
-    v->blend = ds.blend;
-    v->replace = 0;
-    v->depth = ds.depth;
     v->alpha_ref = ds.alpha_ref;
     v->alpha_func = ds.alpha_func;
-    if (studio_capture_on && studio_cap_n < STUDIO_CAP_MAX) {
-        float *c = studio_cap[studio_cap_n++];
-        c[0] = x; c[1] = y; c[2] = z; c[3] = cur_u; c[4] = cur_v;
-        c[5] = cur_color[0]; c[6] = cur_color[1]; c[7] = cur_color[2];
-        c[8] = cur_color[3]; c[9] = (float)tex_slot;
-    }
+    v->u2 = cur_u2;
+    v->v2 = cur_v2;
 }
 
 /* GoldSrc's HUD, console and text rendering use interleaved client arrays:
@@ -4410,17 +4321,17 @@ void glClear(GLbitfield mask)
      * views clear depth between passes) are replayed in order.  Staged world
      * polys must be emitted before such a clear even if no earlier command
      * exists. */
-    if (geometry_enabled && ready && !swapchain_dead && current_framebuffer == 0 &&
-        frame_slot_ready && world_tri_count)
+    if (geometry_enabled && ready && !swapchain_dead &&
+        current_framebuffer == 0 && frame_slot_ready) {
         flush_world_batches();
-    if (geometry_enabled && ready && !swapchain_dead && current_framebuffer == 0 &&
-        frame_slot_ready && frame_cmd_count && frame_cmd_count < MAX_FRAME_CMDS &&
-        (mask & (GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT |
-                 GL_STENCIL_BUFFER_BIT))) {
-        frame_cmd_t *c = &frame_cmds[frame_cmd_count++];
-        c->type = FCMD_CLEAR;
-        c->mask = mask;
-        memcpy(c->color, clear_color, sizeof(c->color));
+        if (frame_cmd_count && frame_cmd_count < MAX_FRAME_CMDS &&
+            (mask & (GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT |
+                     GL_STENCIL_BUFFER_BIT))) {
+            frame_cmd_t *c = &frame_cmds[frame_cmd_count++];
+            c->type = FCMD_CLEAR;
+            c->mask = mask;
+            memcpy(c->color, clear_color, sizeof(c->color));
+        }
     }
     /* GL's framebuffer is not shown while Vulkan presents */
     if (real_gl_clear && !(geometry_enabled && should_skip_gl_draw())) {
@@ -5805,7 +5716,8 @@ static void append_laser(void)
     b->count = 12;
     b->mat = frame_mat_count++;
     /* additive (src alpha, one), depth test LEQUAL, no depth write */
-    b->pkey = BLEND_ADD_ALPHA | (1u << 2) | ((0x203u - 0x200u) << 18) | (1u << 4);
+    b->pkey = BLEND_ADD_ALPHA | PKEY_DEPTH_TEST |
+              ((0x203u - 0x200u) << 18) | PKEY_COLOR_WRITE;
     frame_vertex_count += 8;
     frame_index_count += 12;
 }
@@ -5862,15 +5774,7 @@ static int submit_frame(void)
 
     cur_frame = (cur_frame + 1) % FRAMES_IN_FLIGHT;
     frame_slot_ready = 0;
-    frame_batch_count = 0;
-    frame_cmd_count = 0;
-    frame_mat_count = 0;
-    world_bucket_count = 0;
-    world_tri_count = 0;
-    memset(world_bucket_heads, 0, sizeof(world_bucket_heads));
-    frame_epoch++;
-    frame_vertex_count = 0;
-    frame_index_count = 0;
+    reset_frame_state();
     frame_has_clear = 0;
     return presented;
 }
@@ -5943,15 +5847,7 @@ void SDL_GL_SwapWindow(void *window)
      * still execute its texture uploads. */
     if (upload_recording)
         flush_uploads_sync();
-    frame_vertex_count = 0;
-    frame_index_count = 0;
-    frame_batch_count = 0;
-    frame_cmd_count = 0;
-    frame_mat_count = 0;
-    world_bucket_count = 0;
-    world_tri_count = 0;
-    memset(world_bucket_heads, 0, sizeof(world_bucket_heads));
-    frame_epoch++;
+    reset_frame_state();
     frame_has_clear = 0;
 
     if (!real_sdl_swap_window)
@@ -6841,7 +6737,7 @@ static int studio_draw_gpu(const unsigned char *h, const unsigned char *th,
         GLuint gl_id = force_chrome ? unit_texture[0]
                                     : studio_resolve_tex_gl_id(th, tx, skin_tex);
         vk_texture_t *vt = get_texture_slot(gl_id, 0);
-        uint32_t fl, pkey = cur_draw_pkey | PKEY_SKIN;
+        uint32_t fl, pkey = ds.pkey | PKEY_SKIN;
         frame_batch_t *b;
 
         if (!ms->count)
@@ -6849,12 +6745,12 @@ static int studio_draw_gpu(const unsigned char *h, const unsigned char *th,
         memcpy(&fl, tx + 64, 4);
         fl |= force_flags;
         if (shell_scale > 0.0f) {
-            pkey = (pkey & ~3u & ~(1u << 3)) | BLEND_ADD_ONE;
+            pkey = (pkey & ~3u & ~PKEY_DEPTH_WRITE) | BLEND_ADD_ONE;
         } else if ((fl & STUDIO_NF_MASKED) && rendermode != 5) {
             if (depth_test_enabled)
-                pkey |= 1u << 3;
+                pkey |= PKEY_DEPTH_WRITE;
         } else if ((fl & STUDIO_NF_ADDITIVE) && rendermode == 0) {
-            pkey = (pkey & ~3u & ~(1u << 3)) | BLEND_ADD_ONE;
+            pkey = (pkey & ~3u & ~PKEY_DEPTH_WRITE) | BLEND_ADD_ONE;
         }
         frame_cmds[frame_cmd_count].type = FCMD_DRAW;
         frame_cmds[frame_cmd_count].a = frame_batch_count;
@@ -6866,9 +6762,9 @@ static int studio_draw_gpu(const unsigned char *h, const unsigned char *th,
         b->tex2 = 0;
         b->mat = cur_draw_mat;
         b->pkey = pkey;
-        b->sref = cur_draw_sref;
-        b->bias_s = cur_draw_bias_s;
-        b->bias_c = cur_draw_bias_c;
+        b->sref = ds.sref;
+        b->bias_s = ds.bias_s;
+        b->bias_c = ds.bias_c;
         b->skin_ubo = off;
         emitted += (int)ms->count;
     }
