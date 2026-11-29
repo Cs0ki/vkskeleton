@@ -1,9 +1,14 @@
-# vkskeleton — experimental Vulkan renderer for Sven Co-op (Linux)
+# vkskeleton — experimental Vulkan renderer for Sven Co-op
 
-`vkskeleton` replaces Sven Co-op's OpenGL rendering with Vulkan on Linux,
-without engine source code. It is a preloaded library (`LD_PRELOAD`) that
-intercepts the engine's OpenGL 1.x calls, emulates the fixed-function state it
-uses and draws the frame with Vulkan on the game's own window.
+`vkskeleton` replaces Sven Co-op's OpenGL rendering with Vulkan, without
+engine source code. On Linux it is a preloaded library (`LD_PRELOAD`) that
+intercepts the engine's OpenGL 1.x calls; on Windows it is a plugin for
+[MetaHookSv](https://github.com/MetaHookSv/MetaHookSv) using the same renderer
+core. In both cases it emulates the fixed-function state the engine uses and
+draws the frame with Vulkan on the game's own window.
+
+See [docs/WINDOWS.md](docs/WINDOWS.md) for the Windows/MetaHookSv build; the
+rest of this README (unless noted) describes the original Linux build.
 
 > **Status: experimental.** It runs real maps (world, lightmaps, models, HUD,
 > menus, mirrors) and has been played on, but it is not a complete OpenGL
@@ -61,9 +66,17 @@ Not affiliated with or endorsed by the Sven Co-op team or Valve.
 ## Build
 
 ```sh
-./build.sh          # -> build/vkskeleton.so
+./build.sh          # -> build/vkskeleton.so (Linux)
 make                # same
 make verify         # build, then ldd -r build/vkskeleton.so
+```
+
+Windows/MetaHookSv plugin (cross-compiled here, see [docs/WINDOWS.md](docs/WINDOWS.md)):
+
+```sh
+./build-windows.sh  # -> build/vkskeleton.dll (IPluginsV4, Windows x86)
+make windows        # same
+make verify-windows # build, then check the CreateInterface export
 ```
 
 Overrides: `CC=clang`, `PYTHON=python3`, `CFLAGS=...`, `LDFLAGS=...`, and
@@ -136,7 +149,9 @@ gets in the way).
 See [docs/NOTES.md](docs/NOTES.md) for the research log: GL call traces,
 measurements, profiling results and the reasoning behind each fix.
 The MetaHookSv Renderer project (<https://github.com/MetaHookSv/Renderer>)
-was read as an architecture reference only; no code was taken from it.
+was read as an architecture reference only; no code was taken from it. The
+Windows plugin adapter in `src/metahook_plugin.cpp` implements MetaHookSv's
+published plugin ABI from scratch and does not link against MetaRenderer.
 
 ## License
 
