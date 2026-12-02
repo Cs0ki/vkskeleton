@@ -33,7 +33,7 @@ are isolated in `src/vk_os.h`:
 |---|---|---|
 | Loader | `LD_PRELOAD`, ELF constructor | MetaHookSv, `CreateInterface` |
 | Hook mechanism | `dlsym` / `glXGetProcAddress` / Xlib symbols | MetaHook `IATHook` on `opengl32.dll` / `gdi32.dll` + wgl |
-| Window | captured from `XCreateWindow` | `WindowFromDC(hdc)` in the `SwapBuffers` hook |
+| Window | captured from `XCreateWindow` | `WindowFromDC(wglGetCurrentDC())` of the engine's GL context |
 | Vulkan surface | `VK_KHR_xlib_surface` | `VK_KHR_win32_surface` (`vulkan-1.dll`) |
 | GL calling convention | cdecl | `__stdcall` |
 | Freecam keys | SDL + X11 keymap | `GetAsyncKeyState` |
@@ -58,7 +58,10 @@ Requirements:
 - Vulkan headers with `vulkan/vulkan_win32.h` (`VULKAN_INCLUDE` overrides
   `/usr/include`).
 
-Extra flags can be passed with `WIN_CFLAGS` / `WIN_LDFLAGS`. The build
+Extra flags can be passed with `WIN_CFLAGS` / `WIN_LDFLAGS`. libgcc,
+libstdc++ and winpthread are linked statically, so the DLL only needs
+system DLLs (kernel32, user32, opengl32, the Windows 10+ UCRT) plus the
+GPU driver's `vulkan-1.dll` at run time. The build
 stages the Vulkan headers in a temporary include directory because MinGW
 cannot use the host's glibc headers directly.
 
@@ -102,15 +105,16 @@ blob engine module) for:
   on Linux;
 - `wglGetProcAddress`, so extension pointers (`glActiveTexture`, FBO calls,
   etc.) are wrapped too;
-- `SwapBuffers` (from `opengl32.dll` or `gdi32.dll`, plus `wglSwapBuffers`),
-  which drives the Vulkan frame and presents it.
+- `SDL2.dll!SDL_GL_SwapWindow` (SvEngine), which drives the Vulkan frame and
+  presents it; engines without SDL get `SwapBuffers` (`opengl32.dll` /
+  `gdi32.dll`) or `wglSwapBuffers` hooked instead.
 
 `IPluginsV4::LoadClient` does the same for GL imports in `client.dll` and
 replaces the `CL_CreateMove`, `V_CalcRefdef` and `HUD_GetStudioModelInterface`
 slots of `cl_exportfuncs_t`, providing the freecam and the model fast path.
 
-The Vulkan swapchain is created on the game's own window from the HDC passed
-to `SwapBuffers`, and resized with `GetClientRect`.
+The Vulkan swapchain is created on the window of the engine's current GL
+context and resized with `GetClientRect`.
 
 ## Limitations
 

@@ -48,10 +48,6 @@ typedef void(VKAPI *fn_gl_vertex3f)(GLfloat, GLfloat, GLfloat);
 typedef void(VKAPI *fn_gl_vertex3fv)(const GLfloat *);
 typedef void(VKAPI *fn_gl_vertex3i)(GLint, GLint, GLint);
 typedef void(VKAPI *fn_gl_texcoord2f)(GLfloat, GLfloat);
-typedef void(VKAPI *fn_gl_texcoord2fv)(const GLfloat *);
-typedef void(VKAPI *fn_gl_color3fv)(const GLfloat *);
-typedef void(VKAPI *fn_gl_color4fv)(const GLfloat *);
-typedef void(VKAPI *fn_gl_vertex2fv)(const GLfloat *);
 typedef void(VKAPI *fn_gl_color3f)(GLfloat, GLfloat, GLfloat);
 typedef void(VKAPI *fn_gl_color4f)(GLfloat, GLfloat, GLfloat, GLfloat);
 typedef void(VKAPI *fn_gl_color3ubv)(const GLubyte *);
@@ -108,10 +104,6 @@ static fn_gl_vertex3f real_gl_vertex3f;
 static fn_gl_vertex3fv real_gl_vertex3fv;
 static fn_gl_vertex3i real_gl_vertex3i;
 static fn_gl_texcoord2f real_gl_texcoord2f;
-static fn_gl_texcoord2fv real_gl_texcoord2fv;
-static fn_gl_color3fv real_gl_color3fv;
-static fn_gl_color4fv real_gl_color4fv;
-static fn_gl_vertex2fv real_gl_vertex2fv;
 static fn_gl_color3f real_gl_color3f;
 static fn_gl_color4f real_gl_color4f;
 static fn_gl_color3ubv real_gl_color3ubv;
@@ -1339,61 +1331,16 @@ static vk_texture_t *get_texture_slot(GLuint gl_id, int create)
             texture_slot_by_gl[gl_id] = i + 1;
         return &vk_textures[i];
     }
-    if (!create)
-        return NULL;
-
-    if (vk_texture_count >= MAX_VK_TEXTURES) {
-        /* All slots are in use.  Long sessions (several maps, downloads,
-         * mirrors) can allocate more GL texture IDs than the table holds.
-         * Evict the least recently used slot instead of falling back to the
-         * white default texture: that made new HUD/scoreboard fonts and
-         * mirror targets render as flat rectangles.  Descriptor sets are
-         * kept (the pool never frees them), only the Vulkan image is
-         * reclaimed; destroy_texture_image waits for pending frames. */
-        int victim = -1;
-        uint32_t oldest = UINT32_MAX;
-        GLuint old_id;
-        VkDescriptorSet keep;
-
-        for (i = 1; i < vk_texture_count; i++) {
-            vk_texture_t *t = &vk_textures[i];
-            int u, bound = 0;
-
-            for (u = 0; u < MAX_TEX_UNITS; u++)
-                if (unit_texture[u] == t->gl_id)
-                    bound = 1;
-            if (!bound && t->last_used_serial < oldest) {
-                oldest = t->last_used_serial;
-                victim = i;
+    if (!create || vk_texture_count >= MAX_VK_TEXTURES) {
+        if (create) {
+            static int logged_miss;
+            if (logged_miss < 8) {
+                logged_miss++;
+                logf_msg("vkskeleton: texture slot exhausted GL=%u\n",
+                         (unsigned)gl_id);
             }
         }
-        if (victim < 0) {
-            static int logged_miss;
-            if (logged_miss++ < 8)
-                logf_msg("vkskeleton: no texture slot to recycle for GL=%u\n",
-                         (unsigned)gl_id);
-            return NULL;
-        }
-        {
-            static int logged_recycle;
-            if (logged_recycle++ < 2)
-                logf_msg("vkskeleton: recycling texture slot %d (GL=%u -> %u)\n",
-                         victim, (unsigned)vk_textures[victim].gl_id,
-                         (unsigned)gl_id);
-        }
-        i = victim;
-        old_id = vk_textures[i].gl_id;
-        destroy_texture_image(&vk_textures[i]);
-        if (old_id < TEXTURE_GL_ID_MAX &&
-            texture_slot_by_gl[old_id] == i + 1)
-            texture_slot_by_gl[old_id] = 0;
-        keep = vk_textures[i].desc_set;
-        memset(&vk_textures[i], 0, sizeof(vk_textures[i]));
-        vk_textures[i].desc_set = keep;
-        vk_textures[i].gl_id = gl_id;
-        if (gl_id < TEXTURE_GL_ID_MAX)
-            texture_slot_by_gl[gl_id] = i + 1;
-        return &vk_textures[i];
+        return NULL;
     }
 
     i = vk_texture_count++;
@@ -1536,8 +1483,7 @@ static void flush_uploads_sync(void)
 
 static void upload_texture_pixels(vk_texture_t *tex, uint32_t xoff,
                                   uint32_t yoff, uint32_t w, uint32_t h,
-                                  const unsigned char *pixels, int src_bpp,
-                                  GLenum src_format)
+                                  const unsigned char *pixels, int src_bpp)
 {
     state_serial++;
     VkBufferImageCopy copy = {0};
@@ -1550,8 +1496,6 @@ static void upload_texture_pixels(vk_texture_t *tex, uint32_t xoff,
     size_t src_stride;
     size_t align;
     uint32_t row;
-    int alpha_only = src_format == GL_ALPHA;
-    int luminance_alpha = src_format == GL_LUMINANCE_ALPHA;
 
     if (!device || !upload_map || !upload_cmds[0] || !upload_fence || !tex->image)
         return;
@@ -1593,24 +1537,13 @@ static void upload_texture_pixels(vk_texture_t *tex, uint32_t xoff,
             const unsigned char *s = src + (size_t)row * src_stride;
             if (src_bpp == 4) {
                 memcpy(dst, s, row_bytes);
-            } else {
-                /* Expand GL's 1/2/3-component pixel formats to RGBA8.
-                 * Font atlases are frequently GL_ALPHA or GL_LUMINANCE:
-                 * leaving them unhandled made every glyph sample the white
-                 * default texture, i.e. solid colour bars instead of text. */
+            } else { /* GL_RGB: expand to RGBA with opaque alpha */
                 uint32_t x;
                 for (x = 0; x < w; x++) {
-                    unsigned char *d = dst + x * 4;
-                    const unsigned char *sp = s + x * (size_t)src_bpp;
-                    if (src_bpp == 3) {
-                        d[0] = sp[0]; d[1] = sp[1]; d[2] = sp[2]; d[3] = 255;
-                    } else if (luminance_alpha) {
-                        d[0] = d[1] = d[2] = sp[0]; d[3] = sp[1];
-                    } else if (alpha_only) {
-                        d[0] = d[1] = d[2] = 255; d[3] = sp[0];
-                    } else { /* GL_LUMINANCE / GL_INTENSITY */
-                        d[0] = d[1] = d[2] = sp[0]; d[3] = 255;
-                    }
+                    dst[x * 4 + 0] = s[x * 3 + 0];
+                    dst[x * 4 + 1] = s[x * 3 + 1];
+                    dst[x * 4 + 2] = s[x * 3 + 2];
+                    dst[x * 4 + 3] = 255;
                 }
             }
         }
@@ -1662,7 +1595,7 @@ static void upload_texture_pixels(vk_texture_t *tex, uint32_t xoff,
 
 static int create_vk_texture_image(vk_texture_t *tex, uint32_t width,
                                    uint32_t height, const void *pixels,
-                                   int src_bpp, GLenum src_format)
+                                   int src_bpp)
 {
     state_serial++;
     VkImageCreateInfo image_ci = {0};
@@ -1750,8 +1683,7 @@ static int create_vk_texture_image(vk_texture_t *tex, uint32_t width,
 
     tex->width = width;
     tex->height = height;
-    upload_texture_pixels(tex, 0, 0, width, height, pixels, src_bpp,
-                          src_format);
+    upload_texture_pixels(tex, 0, 0, width, height, pixels, src_bpp);
     return 1;
 }
 
@@ -2210,7 +2142,7 @@ static int create_graphics_resources(void)
         }
         logmsg("vkskeleton: texture resources ready\n");
 
-        if (!create_vk_texture_image(&vk_textures[0], 1, 1, white_pixel, 4, GL_RGBA)) {
+        if (!create_vk_texture_image(&vk_textures[0], 1, 1, white_pixel, 4)) {
             logmsg("vkskeleton: default white texture failed\n");
             return 0;
         }
@@ -2831,17 +2763,21 @@ static int init_vulkan_captured(void)
 
     if (ready || init_attempted)
         return ready;
-    init_attempted = 1;
 
 #ifdef VKSKELETON_WINDOWS
-    /* The Win32 window is captured in the wglSwapBuffers hook (WindowFromDC),
-     * before the first frame is submitted. */
+    /* The engine's window is the one its current GL context draws to.  The
+     * first glClear can come before the context is current: retry later
+     * instead of latching init_attempted. */
     if (!vk_win) {
-        logmsg("vkskeleton: no captured Win32 window yet\n");
-        return 0;
+        HDC dc = wglGetCurrentDC();
+        vk_win = dc ? WindowFromDC(dc) : NULL;
+        if (!vk_win)
+            return 0;
     }
+    init_attempted = 1;
     return init_vulkan(NULL, vk_win);
 #else
+    init_attempted = 1;
     if (!choose_window(&dpy, &win))
         return 0;
     return init_vulkan(dpy, win);
@@ -4318,7 +4254,6 @@ static uint32_t resolve_unit_texture(int unit)
     if (!unit_tex_enabled[unit] || !unit_texture[unit])
         return 0;
     tex = get_texture_slot(unit_texture[unit], 0);
-    if (!(tex && tex->desc_set && tex->valid))
     return (tex && tex->desc_set && tex->valid)
                ? (uint32_t)(tex - vk_textures)
                : 0;
@@ -4595,16 +4530,6 @@ void VKAPI glVertex2f(GLfloat x, GLfloat y)
         real_gl_vertex2f(x, y);
 }
 
-void VKAPI glVertex2fv(const GLfloat *v)
-{
-    if (!real_gl_vertex2fv)
-        real_gl_vertex2fv = (fn_gl_vertex2fv)next_symbol("glVertex2fv");
-    if (v)
-        push_im_vertex(v[0], v[1], 0.0f);
-    if (real_gl_vertex2fv && !im_skip_gl)
-        real_gl_vertex2fv(v);
-}
-
 void VKAPI glVertex3f(GLfloat x, GLfloat y, GLfloat z)
 {
     if (!real_gl_vertex3f)
@@ -4645,19 +4570,6 @@ void VKAPI glTexCoord2f(GLfloat s, GLfloat t)
         real_gl_texcoord2f(s, t);
 }
 
-void VKAPI glTexCoord2fv(const GLfloat *v)
-{
-    if (!real_gl_texcoord2fv)
-        real_gl_texcoord2fv =
-            (fn_gl_texcoord2fv)next_symbol("glTexCoord2fv");
-    if (geometry_enabled && v) {
-        cur_u = v[0];
-        cur_v = v[1];
-    }
-    if (real_gl_texcoord2fv && !im_skip_gl && !gl_skip_state())
-        real_gl_texcoord2fv(v);
-}
-
 void VKAPI glColor3f(GLfloat r, GLfloat g, GLfloat b)
 {
     if (!real_gl_color3f)
@@ -4684,31 +4596,6 @@ void VKAPI glColor4f(GLfloat r, GLfloat g, GLfloat b, GLfloat a)
     }
     if (real_gl_color4f && !im_skip_gl && !gl_skip_state())
         real_gl_color4f(r, g, b, a);
-}
-
-void VKAPI glColor3fv(const GLfloat *v)
-{
-    if (!real_gl_color3fv)
-        real_gl_color3fv = (fn_gl_color3fv)next_symbol("glColor3fv");
-    if (geometry_enabled && v) {
-        cur_color[0] = v[0];
-        cur_color[1] = v[1];
-        cur_color[2] = v[2];
-        cur_color[3] = 1.0f;
-    }
-    if (real_gl_color3fv && !im_skip_gl && !gl_skip_state())
-        real_gl_color3fv(v);
-}
-
-void VKAPI glColor4fv(const GLfloat *v)
-{
-    if (!real_gl_color4fv)
-        real_gl_color4fv = (fn_gl_color4fv)next_symbol("glColor4fv");
-    if (geometry_enabled && v) {
-        memcpy(cur_color, v, 4 * sizeof(float));
-    }
-    if (real_gl_color4fv && !im_skip_gl && !gl_skip_state())
-        real_gl_color4fv(v);
 }
 
 void VKAPI glColor3ubv(const GLubyte *v)
@@ -4967,21 +4854,6 @@ void VKAPI glPixelStorei(GLenum pname, GLint param)
         real_gl_pixel_storei(pname, param);
 }
 
-/* Number of source bytes per pixel for the GL_UNSIGNED_BYTE formats we can
- * expand to RGBA8. Zero means unsupported. */
-static int tex_components(GLenum format)
-{
-    switch (format) {
-    case GL_RGBA: return 4;
-    case GL_RGB: return 3;
-    case GL_LUMINANCE_ALPHA: return 2;
-    case GL_ALPHA:
-    case GL_LUMINANCE:
-    case GL_INTENSITY: return 1;
-    default: return 0;
-    }
-}
-
 void VKAPI glTexImage2D(GLenum target, GLint level, GLint internalformat, GLsizei width,
                   GLsizei height, GLint border, GLenum format, GLenum type,
                   const void *pixels)
@@ -5003,18 +4875,13 @@ void VKAPI glTexImage2D(GLenum target, GLint level, GLint internalformat, GLsize
      * GL_RGBA / GL_BYTE with no data, then fill them with
      * glCopyTexSubImage2D.  Rejecting them left the copy with no image and
      * the mirror white. */
-    {
-        int comp = tex_components(format);
-        if (!pixels)
-            comp = 4; /* storage-only texture (mirror target) */
-        if (geometry_enabled && ready && target == GL_TEXTURE_2D &&
-            level == 0 && comp > 0 &&
-            (type == GL_UNSIGNED_BYTE || !pixels) && width > 0 && height > 0) {
-            vk_texture_t *tex = get_texture_slot(cur_texture, 1);
-            if (tex)
-                create_vk_texture_image(tex, (uint32_t)width, (uint32_t)height,
-                                        pixels, comp, format);
-        }
+    if (geometry_enabled && ready && target == GL_TEXTURE_2D && level == 0 &&
+        (format == GL_RGBA || format == GL_RGB) &&
+        (type == GL_UNSIGNED_BYTE || !pixels) && width > 0 && height > 0) {
+        vk_texture_t *tex = get_texture_slot(cur_texture, 1);
+        if (tex)
+            create_vk_texture_image(tex, (uint32_t)width, (uint32_t)height,
+                                    pixels, format == GL_RGB ? 3 : 4);
     }
 }
 
@@ -5073,20 +4940,17 @@ void VKAPI glTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoff
         real_gl_tex_sub_image2d =
             (fn_gl_tex_sub_image2d)next_symbol("glTexSubImage2D");
 
-    {
-        int comp = tex_components(format);
-        if (geometry_enabled && ready && target == GL_TEXTURE_2D &&
-            level == 0 && comp > 0 && type == GL_UNSIGNED_BYTE &&
-            pixels && width > 0 && height > 0 && xoffset >= 0 && yoffset >= 0) {
-            vk_texture_t *tex = get_texture_slot(cur_texture, 0);
-            if (tex && tex->valid &&
-                xoffset + width <= (GLint)tex->width &&
-                yoffset + height <= (GLint)tex->height) {
-                upload_texture_pixels(tex, (uint32_t)xoffset,
-                                      (uint32_t)yoffset, (uint32_t)width,
-                                      (uint32_t)height, pixels, comp, format);
-                handled = 1;
-            }
+    if (geometry_enabled && ready && target == GL_TEXTURE_2D && level == 0 &&
+        (format == GL_RGBA || format == GL_RGB) && type == GL_UNSIGNED_BYTE &&
+        pixels && width > 0 && height > 0 && xoffset >= 0 && yoffset >= 0) {
+        vk_texture_t *tex = get_texture_slot(cur_texture, 0);
+        if (tex && tex->valid &&
+            xoffset + width <= (GLint)tex->width &&
+            yoffset + height <= (GLint)tex->height) {
+            upload_texture_pixels(tex, (uint32_t)xoffset, (uint32_t)yoffset,
+                                  (uint32_t)width, (uint32_t)height, pixels,
+                                  format == GL_RGB ? 3 : 4);
+            handled = 1;
         }
     }
 
@@ -5615,7 +5479,7 @@ void VKAPI glCopyTexImage2D(GLenum target, GLint level, GLenum ifmt, GLint x, GL
         vk_texture_t *tex = get_texture_slot(cur_texture, 1);
         if (tex && (tex->width != (uint32_t)w || tex->height != (uint32_t)h ||
                     !tex->image))
-            create_vk_texture_image(tex, (uint32_t)w, (uint32_t)h, NULL, 4, GL_RGBA);
+            create_vk_texture_image(tex, (uint32_t)w, (uint32_t)h, NULL, 4);
         handled = queue_framebuffer_copy(target, level, 0, 0, x, y, w, h);
     }
     (void)ifmt;
@@ -7438,14 +7302,10 @@ static void *substitute(const char *symbol, void *result)
     if (!strcmp(symbol, "glVertex2f")) return (void *)glVertex2f;
     if (!strcmp(symbol, "glVertex3f")) return (void *)glVertex3f;
     if (!strcmp(symbol, "glVertex3fv")) return (void *)glVertex3fv;
-    if (!strcmp(symbol, "glVertex2fv")) return (void *)glVertex2fv;
     if (!strcmp(symbol, "glVertex3i")) return (void *)glVertex3i;
     if (!strcmp(symbol, "glTexCoord2f")) return (void *)glTexCoord2f;
-    if (!strcmp(symbol, "glTexCoord2fv")) return (void *)glTexCoord2fv;
     if (!strcmp(symbol, "glColor3f")) return (void *)glColor3f;
     if (!strcmp(symbol, "glColor4f")) return (void *)glColor4f;
-    if (!strcmp(symbol, "glColor3fv")) return (void *)glColor3fv;
-    if (!strcmp(symbol, "glColor4fv")) return (void *)glColor4fv;
     if (!strcmp(symbol, "glColor3ubv")) return (void *)glColor3ubv;
     if (!strcmp(symbol, "glColor4ub")) return (void *)glColor4ub;
     if (!strcmp(symbol, "glColor4ubv")) return (void *)glColor4ubv;
@@ -7565,10 +7425,12 @@ __GLXextFuncPtr glXGetProcAddress(const GLubyte *name)
 
 /* MetaHookSv plugin path.  The engine imports GL from opengl32.dll and gets
  * extension pointers from wglGetProcAddress; MetaHook's IATHook redirects
- * those imports to the same wrappers the Linux dlsym hook would return. */
+ * those imports to the same wrappers the Linux dlsym hook would return.
+ * SvEngine presents with SDL2.dll!SDL_GL_SwapWindow (the SwapBuffers call
+ * happens inside SDL2.dll, out of reach of the engine's import table);
+ * engines without SDL import SwapBuffers / wglSwapBuffers directly. */
 
 static BOOL(WINAPI *real_swap_buffers)(HDC);
-static BOOL WINAPI vk_SwapBuffers(HDC hdc);
 
 static vk_glproc_t WINAPI vk_wglGetProcAddress(LPCSTR name)
 {
@@ -7582,11 +7444,6 @@ static vk_glproc_t WINAPI vk_wglGetProcAddress(LPCSTR name)
                                                      "wglGetProcAddress");
     }
     result = real_getproc ? (void *)real_getproc(name) : NULL;
-    if (name && !strcmp(name, "SwapBuffers") && result) {
-        if (!real_swap_buffers)
-            real_swap_buffers = (BOOL(WINAPI *)(HDC))result;
-        return (vk_glproc_t)vk_SwapBuffers;
-    }
     return (vk_glproc_t)substitute(name, result);
 }
 
@@ -7595,11 +7452,10 @@ static BOOL WINAPI vk_SwapBuffers(HDC hdc)
     if (!enabled || !real_swap_buffers)
         return real_swap_buffers ? real_swap_buffers(hdc) : FALSE;
 
-    if (!device) {
-        /* The engine passes the GL device context of its own window. */
-        vk_win = WindowFromDC(hdc);
+    if (!vk_win)
+        vk_win = WindowFromDC(hdc); /* the engine's own window */
+    if (!device)
         init_vulkan_captured();
-    }
     if (ready && (frame_has_clear || frame_vertex_count) && submit_frame())
         return TRUE;
 
@@ -7617,8 +7473,7 @@ typedef void *(*vk_iat_hook_t)(void *, const char *, const char *, void *,
 static const char *const win_gl_hook_names[] = {
     "glClear", "glClearColor", "glBegin", "glEnd",
     "glVertex2f", "glVertex3f", "glVertex3fv", "glVertex3i",
-    "glTexCoord2f", "glTexCoord2fv", "glColor3f", "glColor4f", "glColor3fv",
-    "glColor4fv", "glVertex2fv", "glColor3ubv", "glColor4ub",
+    "glTexCoord2f", "glColor3f", "glColor4f", "glColor3ubv", "glColor4ub",
     "glColor4ubv", "glMatrixMode", "glLoadIdentity", "glPushMatrix",
     "glPopMatrix", "glTranslatef", "glRotatef", "glScalef", "glOrtho",
     "glFrustum", "glLoadMatrixf", "glEnable", "glDisable", "glBindTexture",
@@ -7652,6 +7507,11 @@ static void win_hook_module(void *module, vk_iat_hook_t iat)
     }
     iat(module, "opengl32.dll", "wglGetProcAddress",
         (void *)vk_wglGetProcAddress, (void **)&real_getproc);
+    /* SDL_GL_SwapWindow() is the shared (Linux) swap hook; it forwards to
+     * real_sdl_swap_window when Vulkan does not present the frame. */
+    if (iat(module, "SDL2.dll", "SDL_GL_SwapWindow", (void *)SDL_GL_SwapWindow,
+            (void **)&real_sdl_swap_window))
+        return;
     if (!iat(module, "opengl32.dll", "SwapBuffers", (void *)vk_SwapBuffers,
              (void **)&real_swap_buffers) &&
         !iat(module, "gdi32.dll", "SwapBuffers", (void *)vk_SwapBuffers,

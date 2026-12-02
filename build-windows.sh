@@ -57,7 +57,8 @@ read -r -a USER_LDFLAGS <<< "${WIN_LDFLAGS:-}"
 "$WINCXX" -shared -static-libgcc -static-libstdc++ \
     -Wl,--no-undefined "${USER_LDFLAGS[@]}" \
     -o build/vkskeleton.dll build/vkskeleton-win.o build/metahook_plugin.o \
-    -lopengl32 -lgdi32 -luser32 -lkernel32 -lpthread
+    -lopengl32 -lgdi32 -luser32 -lkernel32 \
+    -Wl,-Bstatic -lwinpthread -Wl,-Bdynamic
 
 nm_tool="${WINCC%gcc}nm"
 if command -v "$nm_tool" >/dev/null 2>&1; then
