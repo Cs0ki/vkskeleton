@@ -92,14 +92,23 @@ struct ApiPrefix {
     void *BlobIATHook;        /* 55 */
 };
 
-/* Leading part of cl_exportfuncs_t. */
-struct ExportPrefix {
-    void *pad0[14];           /* 0..13 */
-    void *CL_CreateMove;      /* 14 */
-    void *pad1[4];            /* 15..18 */
-    void *V_CalcRefdef;       /* 19 */
-    void *pad2[19];           /* 20..38 */
-    void *HUD_GetStudioModelInterface; /* 39 */
+/* cl_exportfuncs_t (MetaHook include/cdll_export.h): one function pointer
+ * per client.dll export, in this order. */
+const char *const client_export_names[] = {
+    "Initialize", "HUD_Init", "HUD_VidInit", "HUD_Redraw",
+    "HUD_UpdateClientData", "HUD_Reset", "HUD_PlayerMove",
+    "HUD_PlayerMoveInit", "HUD_PlayerMoveTexture", "IN_ActivateMouse",
+    "IN_DeactivateMouse", "IN_MouseEvent", "IN_ClearStates", "IN_Accumulate",
+    "CL_CreateMove", "CL_IsThirdPerson", "CL_CameraOffset", "KB_Find",
+    "CAM_Think", "V_CalcRefdef", "HUD_AddEntity", "HUD_CreateEntities",
+    "HUD_DrawNormalTriangles", "HUD_DrawTransparentTriangles",
+    "HUD_StudioEvent", "HUD_PostRunCmd", "HUD_Shutdown",
+    "HUD_TxferLocalOverrides", "HUD_ProcessPlayerState",
+    "HUD_TxferPredictionData", "Demo_ReadBuffer", "HUD_ConnectionlessPacket",
+    "HUD_GetHullBounds", "HUD_Frame", "HUD_Key_Event", "HUD_TempEntUpdate",
+    "HUD_GetUserEntity", "HUD_VoiceStatus", "HUD_DirectorMessage",
+    "HUD_GetStudioModelInterface", "HUD_ChatInputPosition",
+    "HUD_GetPlayerTeam", "ClientFactory",
 };
 
 typedef void *(*GetModuleFn)(void);
@@ -164,12 +173,11 @@ void MH_THISCALL VkPluginsV4::LoadClient(void *exportfuncs)
     vkskeleton_win_install_hooks(NULL, client, NULL, blob, api->IATHook,
                                  api->BlobIATHook);
 
-    ExportPrefix *exports = (ExportPrefix *)exportfuncs;
-    if (exports) {
-        vkskeleton_win_client_export(&exports->CL_CreateMove, "CL_CreateMove");
-        vkskeleton_win_client_export(&exports->V_CalcRefdef, "V_CalcRefdef");
-        vkskeleton_win_client_export(&exports->HUD_GetStudioModelInterface,
-                                     "HUD_GetStudioModelInterface");
+    void **slots = (void **)exportfuncs;
+    if (slots) {
+        for (unsigned i = 0;
+             i < sizeof(client_export_names) / sizeof(client_export_names[0]); i++)
+            vkskeleton_win_client_export(&slots[i], client_export_names[i]);
     }
 }
 

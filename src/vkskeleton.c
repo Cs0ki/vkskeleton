@@ -2591,9 +2591,29 @@ static int init_vulkan(vk_display_t dpy, vk_window_t win)
         uint32_t n = 0;
         const char *const *extra = vkx_device_extensions ? vkx_device_extensions()
                                                          : NULL;
+        PFN_vkEnumerateDeviceExtensionProperties enum_exts =
+            (PFN_vkEnumerateDeviceExtensionProperties)fp_vkGetInstanceProcAddr(
+                instance, "vkEnumerateDeviceExtensionProperties");
+        static VkExtensionProperties avail[512];
+        uint32_t navail = 512, k;
+
+        if (!enum_exts ||
+            enum_exts(physdev, NULL, &navail, avail) < VK_SUCCESS)
+            navail = 0;
         all_exts[n++] = dev_exts[0];
-        while (extra && *extra && n < 16)
-            all_exts[n++] = *extra++;
+        /* A module's extension the device lacks is skipped (and logged)
+         * rather than failing vkCreateDevice and with it the renderer. */
+        for (; extra && *extra && n < 16; extra++) {
+            for (k = 0; k < navail; k++)
+                if (!strcmp(avail[k].extensionName, *extra))
+                    break;
+            if (k < navail || !enum_exts) {
+                all_exts[n++] = *extra;
+            } else {
+                logf_msg("vkskeleton: device extension %s unsupported; "
+                         "not enabled for the vkx module\n", *extra);
+            }
+        }
         dci.enabledExtensionCount = n;
         dci.ppEnabledExtensionNames = all_exts;
     }
@@ -7309,6 +7329,23 @@ static void *substitute(const char *symbol, void *result)
     if (!strcmp(symbol, "glClear")) return (void *)glClear;
     if (!strcmp(symbol, "glClearColor")) return (void *)glClearColor;
     if (!strcmp(symbol, "SDL_GL_SwapWindow")) return (void *)SDL_GL_SwapWindow;
+#ifdef VKSKELETON_LINUX
+    /* client.so exports go to a linked vkx module first; the renderer's own
+     * wrappers below then wrap whatever it returned, so both run (the
+     * studio-interface hook used to shadow the module's). */
+    if (vkx_client_symbol && strcmp(symbol, "V_CalcRefdef") &&
+        strcmp(symbol, "CL_CreateMove")) {
+        Dl_info di;
+        size_t n;
+        if (dladdr(result, &di) && di.dli_fname &&
+            (n = strlen(di.dli_fname)) >= 9 &&
+            !strcmp(di.dli_fname + n - 9, "client.so")) {
+            void *w = vkx_client_symbol(symbol, result);
+            if (w)
+                result = w;
+        }
+    }
+#endif
     if (!strcmp(symbol, "V_CalcRefdef")) { /* client.so view hook: freecam */
         real_v_calcrefdef = (fn_v_calcrefdef)result; /* client.so reloads on video restart */
         return (void *)vk_V_CalcRefdef;
@@ -7321,19 +7358,6 @@ static void *substitute(const char *symbol, void *result)
         real_cl_createmove = (fn_cl_createmove)result; /* client.so reloads on video restart */
         return (void *)vk_CL_CreateMove;
     }
-#ifdef VKSKELETON_LINUX
-    if (vkx_client_symbol) {
-        Dl_info di; /* other client.so exports: offered to the module */
-        size_t n;
-        if (dladdr(result, &di) && di.dli_fname &&
-            (n = strlen(di.dli_fname)) >= 9 &&
-            !strcmp(di.dli_fname + n - 9, "client.so")) {
-            void *w = vkx_client_symbol(symbol, result);
-            if (w)
-                return w;
-        }
-    }
-#endif
     if (!geometry_enabled)
         return result;
 
@@ -7581,12 +7605,20 @@ void vkskeleton_win_log(const char *msg)
     logmsg(msg);
 }
 
-/* Wrap a client.dll export slot (V_CalcRefdef, CL_CreateMove,
- * HUD_GetStudioModelInterface) with the same hooks used on Linux. */
+/* Wrap a client.dll export slot.  As on Linux, a linked vkx module sees
+ * every export except V_CalcRefdef / CL_CreateMove first; the renderer's
+ * own hooks (V_CalcRefdef, CL_CreateMove, HUD_GetStudioModelInterface)
+ * then wrap the result. */
 void vkskeleton_win_client_export(void **slot, const char *name)
 {
     if (!enabled || !slot || !*slot || !name)
         return;
+    if (vkx_client_symbol && strcmp(name, "V_CalcRefdef") &&
+        strcmp(name, "CL_CreateMove")) {
+        void *w = vkx_client_symbol(name, *slot);
+        if (w)
+            *slot = w;
+    }
     if (!strcmp(name, "CL_CreateMove")) {
         real_cl_createmove = (fn_cl_createmove)*slot;
         *slot = (void *)vk_CL_CreateMove;
@@ -7694,11 +7726,13 @@ void vkskeleton_win_init(void)
 }
 #endif
 
-#ifdef VKSKELETON_WINDOWS
+#if defined(VKSKELETON_WINDOWS) && !defined(VKSKELETON_VKX_MODULE)
 /* MinGW/PE resolves undefined __attribute__((weak)) references to an
  * arbitrary fallback symbol, which would make the vkx_* checks below look
  * as if a linked extension module were present.  Define no-op weak stubs
- * instead; a real module linked into the DLL can still override them. */
+ * instead.  Builds that link a module (vkskeleton-vr) define
+ * VKSKELETON_VKX_MODULE: with two weak definitions MinGW would keep
+ * whichever came first. */
 __attribute__((weak)) const char *const *vkx_device_extensions(void)
 {
     return NULL;
@@ -7739,7 +7773,8 @@ __attribute__((weak)) int vkx_viewmodel(float m[16])
 __attribute__((weak)) void *vkx_client_symbol(const char *name, void *real)
 {
     (void)name;
-    return real;
+    (void)real;
+    return NULL; /* no wrapper */
 }
 __attribute__((weak)) int vkx_laser(float from[3], float dir[3])
 {
