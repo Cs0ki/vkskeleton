@@ -69,12 +69,17 @@ cannot use the host's glibc headers directly.
 
 1. Install MetaHookSv and launch Sven Co-op through it at least once, so the
    `svencoop/metahook/` layout and a `plugins.lst` exist.
-2. Copy `build/vkskeleton.dll` into the game's plugin directory (normally
-   `svencoop/metahook/dlls/`, alongside the other `.dll` plugins).
+2. Copy `build/vkskeleton.dll` into `svencoop/metahook/plugins/` (where
+   MetaHook loads plugins from). Make sure the release's
+   `svencoop/metahook/gamedata/svencoop-*.json` files were copied too:
+   without the one matching your `hw.dll`, MetaHook stops with
+   "MH_LoadEngine: Failed to load gamedata".
 3. Add `vkskeleton.dll` to `svencoop/metahook/configs/plugins.lst`. Put it
    **before** `Renderer.dll` if that plugin is also installed; the two are
    full renderer replacements and must not both be active.
-4. Launch the game from MetaHook. Use the `-gl` launch parameter, since this
+4. Use `MetaHook.exe` renamed to `svencoop.exe` (keep the original), not
+   `MetaHook_blob.exe`: the blob launcher is for GoldSrc 3248-4554 and takes
+   the mod folder from its own file name. Launch the game from MetaHook. Use the `-gl` launch parameter, since this
    renderer replaces the OpenGL path (software mode is not supported).
 
 To disable it again, remove the line from `plugins.lst`. No files in the game

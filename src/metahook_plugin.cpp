@@ -29,15 +29,25 @@ void vkskeleton_win_client_export(void **slot, const char *name);
 
 namespace {
 
+/* MetaHook is built with MSVC.  There IBaseInterface's virtual destructor is
+ * ONE vtable slot (the scalar deleting destructor, __thiscall(unsigned)),
+ * whereas GCC/MinGW (Itanium ABI) emits TWO slots for a virtual destructor.
+ * Declaring "virtual ~VkPluginsV4()" therefore shifted every method by one:
+ * MetaHook's Init() call landed in our deleting destructor, which freed a
+ * static object and left 12 bytes of arguments on the stack.  So no virtual
+ * destructor here: slot 0 is an explicit stand-in with the MSVC signature,
+ * and all methods are __thiscall like MSVC member functions. */
+#define MH_THISCALL __attribute__((thiscall))
+
 class VkPluginsV4 {
 public:
-    virtual ~VkPluginsV4() {}
-    virtual void Init(void *api, void *iface, void *save);
-    virtual void Shutdown(void);
-    virtual void LoadEngine(void *engfuncs);
-    virtual void LoadClient(void *exportfuncs);
-    virtual void ExitGame(int result);
-    virtual const char *GetVersion(void);
+    virtual void *MH_THISCALL ScalarDeletingDestructor(unsigned int flags);
+    virtual void MH_THISCALL Init(void *api, void *iface, void *save);
+    virtual void MH_THISCALL Shutdown(void);
+    virtual void MH_THISCALL LoadEngine(void *engfuncs);
+    virtual void MH_THISCALL LoadClient(void *exportfuncs);
+    virtual void MH_THISCALL ExitGame(int result);
+    virtual const char *MH_THISCALL GetVersion(void);
 };
 
 /* Leading part of metahook_api_t (METAHOOK_API_VERSION 115). */
@@ -73,17 +83,22 @@ typedef void *(*GetModuleFn)(void);
 VkPluginsV4 g_plugin;
 void *g_api;
 
-void VkPluginsV4::Init(void *api, void *, void *)
+void *MH_THISCALL VkPluginsV4::ScalarDeletingDestructor(unsigned int)
+{
+    return this; /* static singleton: never freed */
+}
+
+void MH_THISCALL VkPluginsV4::Init(void *api, void *, void *)
 {
     g_api = api;
     vkskeleton_win_init();
 }
 
-void VkPluginsV4::Shutdown(void)
+void MH_THISCALL VkPluginsV4::Shutdown(void)
 {
 }
 
-void VkPluginsV4::LoadEngine(void *)
+void MH_THISCALL VkPluginsV4::LoadEngine(void *)
 {
     ApiPrefix *api = (ApiPrefix *)g_api;
     if (!api)
@@ -99,7 +114,7 @@ void VkPluginsV4::LoadEngine(void *)
                                  api->BlobIATHook);
 }
 
-void VkPluginsV4::LoadClient(void *exportfuncs)
+void MH_THISCALL VkPluginsV4::LoadClient(void *exportfuncs)
 {
     ApiPrefix *api = (ApiPrefix *)g_api;
     if (!api)
@@ -123,11 +138,11 @@ void VkPluginsV4::LoadClient(void *exportfuncs)
     }
 }
 
-void VkPluginsV4::ExitGame(int)
+void MH_THISCALL VkPluginsV4::ExitGame(int)
 {
 }
 
-const char *VkPluginsV4::GetVersion(void)
+const char *MH_THISCALL VkPluginsV4::GetVersion(void)
 {
     return "vkskeleton-vulkan 0.2 (MetaHookSv)";
 }
