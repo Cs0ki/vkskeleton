@@ -318,11 +318,16 @@ typedef struct {
      * frame_batches[], not per vertex (56 bytes instead of 68). */
 } vk_vertex_t;
 
-/* Big maps (bts_rc) plus a previous map's textures exhausted 4096 slots and
- * fell back to the white default.  Slots are now also freed on
- * glDeleteTextures and reused. */
+/* GoldSrc hands out texture IDs from an increasing counter and rarely
+ * deletes them, so a big map (bts_rc, ~9000 textures after downloads) filled
+ * the old 8192-slot table.  Textures created afterwards -- notably VGUI font
+ * pages, which are allocated lazily the first time text is drawn -- fell back
+ * to the white default and drew text as solid bars.  Slots cannot be evicted:
+ * GL never re-uploads a texture, so an evicted one would stay white.  Slots
+ * are freed on glDeleteTextures and reused.  Override with
+ * -DMAX_VK_TEXTURES=... (descriptor pool size follows). */
 #ifndef MAX_VK_TEXTURES
-#define MAX_VK_TEXTURES 8192
+#define MAX_VK_TEXTURES 32768
 #endif
 #define TEXTURE_GL_ID_MAX 65536
 static int texture_slot_by_gl[TEXTURE_GL_ID_MAX]; /* stored as slot + 1 */
@@ -1311,14 +1316,15 @@ static vk_texture_t *get_texture_slot(GLuint gl_id, int create)
 
     if (gl_id == 0)
         return &vk_textures[0];
-    if (gl_id < TEXTURE_GL_ID_MAX && texture_slot_by_gl[gl_id])
-        return &vk_textures[texture_slot_by_gl[gl_id] - 1];
-    for (i = 1; i < vk_texture_count; i++) {
-        if (vk_textures[i].gl_id == gl_id) {
-            if (gl_id < TEXTURE_GL_ID_MAX)
-                texture_slot_by_gl[gl_id] = i + 1;
-            return &vk_textures[i];
-        }
+    if (gl_id < TEXTURE_GL_ID_MAX) {
+        /* the index is authoritative below TEXTURE_GL_ID_MAX: no scan (a
+         * missing texture used to cost a full table walk per lookup) */
+        if (texture_slot_by_gl[gl_id])
+            return &vk_textures[texture_slot_by_gl[gl_id] - 1];
+    } else {
+        for (i = 1; i < vk_texture_count; i++)
+            if (vk_textures[i].gl_id == gl_id)
+                return &vk_textures[i];
     }
     if (create && free_texture_slot_count > 0) {
         VkDescriptorSet keep;
@@ -1336,8 +1342,9 @@ static vk_texture_t *get_texture_slot(GLuint gl_id, int create)
             static int logged_miss;
             if (logged_miss < 8) {
                 logged_miss++;
-                logf_msg("vkskeleton: texture slot exhausted GL=%u\n",
-                         (unsigned)gl_id);
+                logf_msg("vkskeleton: texture slot exhausted GL=%u "
+                         "(%d slots; raise MAX_VK_TEXTURES)\n",
+                         (unsigned)gl_id, MAX_VK_TEXTURES);
             }
         }
         return NULL;
@@ -5934,6 +5941,9 @@ void SDL_GL_SwapWindow(void *window)
                     logf_msg("vkskeleton: studio not eligible:%s\n", buf);
                 memset(sf_count, 0, sizeof(sf_count));
             }
+            logf_msg("vkskeleton: textures: %d of %d slots in use\n",
+                     vk_texture_count - 1 - free_texture_slot_count,
+                     MAX_VK_TEXTURES);
             if (world_staged_draws) {
                 logf_msg("vkskeleton: world: %u GL_POLYGON draws -> %u Vulkan "
                          "draws (%u triangles, %.1f triangles/draw)\n",
