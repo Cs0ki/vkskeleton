@@ -121,7 +121,7 @@ if re.fullmatch(r"mailbox|immediate|fifo", mode):
     hook = f"export VKSKELETON_PRESENT_MODE={mode}\n" + hook
 if os.environ.get("VKSKELETON_DEBUG", "") == "1":
     hook = "export VKSKELETON_DEBUG=1\n" + hook
-for var in ("VKSKELETON_RENDER_THREAD", "VKSKELETON_STUDIO", "VKSKELETON_GPU_SKIN", "VKSKELETON_WORLD_BATCH", "VKSKELETON_SHADER_SPEC"):
+for var in ("VKSKELETON_RENDER_THREAD", "VKSKELETON_STUDIO", "VKSKELETON_GPU_SKIN", "VKSKELETON_WORLD_BATCH", "VKSKELETON_SHADER_SPEC", "VKSKELETON_PROFILE"):
     if os.environ.get(var, "") in ("0", "1"):
         hook = f"export {var}={os.environ[var]}\n" + hook
 anchor = "STATUS=42\nwhile"

@@ -613,3 +613,17 @@ The render thread (see "Optional render thread" above) is now on by default;
 `VKSKELETON_RENDER_THREAD=0` restores the synchronous path. `play_vulkan.sh`
 passes `VKSKELETON_RENDER_THREAD`, `VKSKELETON_STUDIO` and
 `VKSKELETON_GPU_SKIN` (0/1) through to the game.
+
+## Profiling round 3 (bts_rc, perf + in-process sampler)
+
+`VKSKELETON_PROFILE=1` adds an in-process sampler, because `perf` is not always installed and `ptrace_scope=1` blocks attaching to a game started by Steam. It is a POSIX timer on the game thread's CPU clock that sends `SIGPROF` every 0.5 ms of CPU time. Samples are attributed to modules every 900 frames, the CPU ms/frame of the game and render threads are logged, and per-address counts go to `<log>.prof` (`tools/prof_report.py` maps them to functions).
+
+Findings:
+
+- **The engine's frame limiter busy-waits.** Capped at `fps_max 91`, the game thread used 10.9 ms of CPU in an 11.0 ms frame, about 70% of it in libc + the vDSO clock. Profile uncapped, or the spin dominates.
+- **Servers push `fps_max`.** A server changed it to 999 and then 222, and the engine saves the value to `svencoop/config.cfg`. Check the value and restore it after benchmarking online. Some "uncapped" online samples were in fact capped at 222.
+- **Online runs aren't repeatable.** Even with `+map bts_rc` the client was pulled onto a server seconds after loading (no `connect` in configs or launch options; most likely a Steam join request). Comparisons below are shares of game-thread time, not FPS.
+- **Brush-heavy view (~4900 GL_POLYGON per frame, 5.6 ms/frame, `perf record -e cycles:u`), game thread:** `hw.so` 32%, kernel time (`ip=0` under `:u`) ~16%, vkskeleton 13%, libc 12%, client.so 3%, Mesa GL 2%. The renderer's share is spread over per-vertex wrappers (`glVertex3fv`, `glMultiTexCoord2fARB`, `push_im_vertex`), state tracking and i386 PIC thunks. No single hotspot is left.
+- **Fixed: matrix cache.** `frame_matrix_for_draw` hashed its 224-byte key with byte-wise FNV (224 dependent multiplies on every matrix change), and `frame_slot_begin` cleared the whole 512 KiB hash-head table every frame. It now hashes the 22 distinguishing words in two multiply lanes (a full `memcmp` still confirms each hit) and clears only the buckets the slot filled. The matrix path went from 7.8% of the game thread to 2.6%, measured in a scene with about 13x as many brush polygons. Also fixed a latent bug: `reset_frame_state()` on the dropped-frame paths zeroed `frame_mat_count` without clearing the hash, so a lookup could return an index past the count.
+
+What is left for brushes is mostly engine CPU time: BSP traversal plus one `glBegin`/`glVertex*`/`glEnd` sequence per polygon. `hw.so` keeps only imports and GLEW globals in its symbol table (no `R_DrawWorld`, `R_RecursiveWorldNode`, ...), and MetaHookSv's gamedata covers only Windows binaries. So a MetaRenderer-style static BSP vertex buffer on Linux would need byte-pattern scanning of the engine. Within the GL stream, what's left is per-call wrapper overhead (a few percent).

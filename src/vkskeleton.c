@@ -420,6 +420,11 @@ static uint32_t mat_hash_head_store[FRAMES_IN_FLIGHT][MAT_HASH_SIZE];
 static uint32_t mat_hash_next_store[FRAMES_IN_FLIGHT][MAX_FRAME_MATS];
 static uint32_t *mat_hash_head = mat_hash_head_store[0];
 static uint32_t *mat_hash_next = mat_hash_next_store[0];
+/* Buckets each slot filled last time, so reusing a slot clears only those
+ * (clearing the whole 512 KiB head table every frame cost more than the
+ * lookups it saved). */
+static uint32_t mat_bucket_store[FRAMES_IN_FLIGHT][MAX_FRAME_MATS];
+static uint32_t mat_bucket_count[FRAMES_IN_FLIGHT];
 #define MAX_FRAME_BATCHES 65536
 static frame_batch_t frame_batches_store[FRAMES_IN_FLIGHT][MAX_FRAME_BATCHES];
 static frame_batch_t *frame_batches = frame_batches_store[0];
@@ -3868,8 +3873,19 @@ static void reset_world_batches(void)
     memset(world_bucket_heads, 0, sizeof(world_bucket_heads));
 }
 
+/* Empty the matrix hash of the slot being (re)started.  Must accompany every
+ * frame_mat_count reset, or a lookup could return an index past the count. */
+static void mat_hash_clear(int slot)
+{
+    uint32_t k;
+    for (k = 0; k < mat_bucket_count[slot]; k++)
+        mat_hash_head_store[slot][mat_bucket_store[slot][k]] = 0;
+    mat_bucket_count[slot] = 0;
+}
+
 static void reset_frame_state(void)
 {
+    mat_hash_clear(cur_frame);
     frame_vertex_count = 0;
     frame_index_count = 0;
     frame_batch_count = 0;
@@ -3895,7 +3911,6 @@ static int frame_slot_begin(void)
     frame_mats = frame_mats_store[cur_frame];
     mat_hash_head = mat_hash_head_store[cur_frame];
     mat_hash_next = mat_hash_next_store[cur_frame];
-    memset(mat_hash_head, 0, MAT_HASH_SIZE * sizeof(*mat_hash_head));
     frame_vertices = (vk_vertex_t *)((char *)vertex_map +
                                      (size_t)cur_frame * FRAME_VERTEX_BYTES);
     frame_indices = (uint32_t *)((char *)index_map +
@@ -3947,14 +3962,26 @@ static frame_batch_t *acquire_draw_batch(uint32_t tex, uint32_t tex2,
     return b;
 }
 
-static uint32_t hash_fnv32(const void *data, size_t n, uint32_t h)
+/* Hash of a draw-matrix record: the folded MVP + clip plane (floats 0..19)
+ * and the depth range (52, 53).  Projection/modelview copies are left out;
+ * lookups memcmp the whole record, so a collision only costs a compare.
+ * Two independent multiply lanes: the old byte-wise FNV over all 224 bytes
+ * was a chain of 224 dependent multiplies on every matrix change. */
+static uint32_t hash_mat_record(const float *o)
 {
-    const unsigned char *p = (const unsigned char *)data;
-    size_t i;
-    for (i = 0; i < n; i++) {
-        h ^= p[i];
-        h *= 16777619u;
+    uint32_t w[22], h0 = 0x9e3779b9u, h1 = 0x85ebca6bu, h;
+    int i;
+
+    memcpy(w, o, 20 * sizeof(float));
+    memcpy(w + 20, o + 52, 2 * sizeof(float));
+    for (i = 0; i < 22; i += 2) {
+        h0 = (h0 ^ w[i]) * 0x01000193u;
+        h1 = (h1 ^ w[i + 1]) * 0x5bd1e995u;
     }
+    h = h0 ^ (h1 >> 13) ^ (h1 << 19);
+    h ^= h >> 15;
+    h *= 0x2c1b3c6du;
+    h ^= h >> 12;
     return h;
 }
 
@@ -4099,8 +4126,7 @@ static uint32_t frame_matrix_for_draw(void)
         o[19] = 1.0f; /* distance 1 for every vertex: nothing clipped */
     }
     {
-        uint32_t h = hash_fnv32(o, sizeof(o), 2166136261u);
-        uint32_t idx = h & (MAT_HASH_SIZE - 1);
+        uint32_t idx = hash_mat_record(o) & (MAT_HASH_SIZE - 1);
         uint32_t i;
         for (i = mat_hash_head[idx]; i; i = mat_hash_next[i - 1]) {
             if (!memcmp(frame_mats[i - 1], o, sizeof(o)))
@@ -4109,6 +4135,8 @@ static uint32_t frame_matrix_for_draw(void)
         if (frame_mat_count >= MAX_FRAME_MATS)
             return ~0u;
         memcpy(frame_mats[frame_mat_count], o, sizeof(o));
+        if (!mat_hash_head[idx])
+            mat_bucket_store[cur_frame][mat_bucket_count[cur_frame]++] = idx;
         mat_hash_next[frame_mat_count] = mat_hash_head[idx];
         mat_hash_head[idx] = frame_mat_count + 1;
         return frame_mat_count++;
@@ -5907,8 +5935,11 @@ static int submit_frame(void)
     return presented;
 }
 
+#include "vk_profile.h"
+
 void SDL_GL_SwapWindow(void *window)
 {
+    prof_frame(render_thread_started, render_thread);
     if (debug_enabled)
         dbg.frames++;
     {
@@ -7616,6 +7647,8 @@ static void vkskeleton_init_common(void)
     skip_gl_draws = !(e && *e && strcmp(e, "0"));
     e = getenv("VKSKELETON_DEBUG");
     debug_enabled = enabled && e && *e && strcmp(e, "0");
+    e = getenv("VKSKELETON_PROFILE");
+    prof_enabled = enabled && e && *e && strcmp(e, "0");
     e = getenv("VKSKELETON_GEOMETRY");
 #ifdef VKSKELETON_WINDOWS
     /* A MetaHook plugin is loaded on purpose: capture GL geometry unless

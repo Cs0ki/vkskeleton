@@ -117,6 +117,7 @@ stock OpenGL renderer.
 | `VKSKELETON_WORLD_BATCH=0` | keep each opaque brush polygon as its own Vulkan draw (batching is on by default) |
 | `VKSKELETON_SHADER_SPEC=0` | use one fragment shader variant with both lightmap sampling and alpha test enabled (specialization is on by default) |
 | `VKSKELETON_DEBUG=1` | extra one-shot logging of GL state events |
+| `VKSKELETON_PROFILE=1` | log game/render-thread CPU ms per frame and a sampled per-module profile every 900 frames; per-function detail with `tools/prof_report.py <log>.prof` (Linux) |
 
 Logs: `/tmp/vkplay.log.<pid>` (renderer) and `/tmp/vk-play-stdout.log` (game).
 
