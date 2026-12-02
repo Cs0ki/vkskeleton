@@ -25,7 +25,27 @@ void vkskeleton_win_init(void);
 int vkskeleton_win_install_hooks(void *engine, void *client, void *engine_blob,
                                  void *client_blob, void *iat, void *blob_iat);
 void vkskeleton_win_client_export(void **slot, const char *name);
+void vkskeleton_win_log(const char *msg);
 }
+
+/* All MetaHook interfaces are MSVC classes: __thiscall member functions. */
+#define MH_THISCALL __attribute__((thiscall))
+
+/* MetaHook's ICommandLine (include/Interface/ICommandLine.h), first five
+ * slots in MSVC vtable order; no virtual destructor.  Declared outside the
+ * anonymous namespace on purpose: with internal linkage and no implementation
+ * in this file, GCC treats calls through it as unreachable (it emitted
+ * "call 0" for CheckParm). */
+class MhCommandLine {
+public:
+    virtual void MH_THISCALL CreateCmdLine(const char *commandline) = 0;
+    virtual const char *MH_THISCALL GetCmdLine(void) const = 0;
+    virtual const char *MH_THISCALL CheckParm(const char *psz,
+                                              const char **value) const = 0;
+    virtual void MH_THISCALL RemoveParm(const char *parm) = 0;
+    virtual void MH_THISCALL AppendParm(const char *parm,
+                                        const char *values) = 0;
+};
 
 namespace {
 
@@ -37,7 +57,6 @@ namespace {
  * static object and left 12 bytes of arguments on the stack.  So no virtual
  * destructor here: slot 0 is an explicit stand-in with the MSVC signature,
  * and all methods are __thiscall like MSVC member functions. */
-#define MH_THISCALL __attribute__((thiscall))
 
 class VkPluginsV4 {
 public:
@@ -48,6 +67,11 @@ public:
     virtual void MH_THISCALL LoadClient(void *exportfuncs);
     virtual void MH_THISCALL ExitGame(int result);
     virtual const char *MH_THISCALL GetVersion(void);
+};
+
+/* Leading part of mh_interface_t. */
+struct InterfacePrefix {
+    MhCommandLine *CommandLine;
 };
 
 /* Leading part of metahook_api_t (METAHOOK_API_VERSION 115). */
@@ -88,10 +112,21 @@ void *MH_THISCALL VkPluginsV4::ScalarDeletingDestructor(unsigned int)
     return this; /* static singleton: never freed */
 }
 
-void MH_THISCALL VkPluginsV4::Init(void *api, void *, void *)
+void MH_THISCALL VkPluginsV4::Init(void *api, void *iface, void *)
 {
+    InterfacePrefix *mh = (InterfacePrefix *)iface;
+
     g_api = api;
     vkskeleton_win_init();
+    /* The Windows engine renders into offscreen framebuffer objects and
+     * stretches the result to the window; vkskeleton only renders draws
+     * aimed at the default framebuffer, so that left the screen black.
+     * -nofbo makes the engine draw to the window directly.  Init runs
+     * before the engine parses its command line and sets up video. */
+    if (mh && mh->CommandLine && !mh->CommandLine->CheckParm("-nofbo", NULL)) {
+        mh->CommandLine->AppendParm("-nofbo", NULL);
+        vkskeleton_win_log("vkskeleton: added -nofbo to the engine command line\n");
+    }
 }
 
 void MH_THISCALL VkPluginsV4::Shutdown(void)

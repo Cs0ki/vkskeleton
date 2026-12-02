@@ -5,11 +5,12 @@ This directory's renderer can also be built as a plugin for the Windows
 `LD_PRELOAD` build is unchanged: `build.sh` still produces
 `build/vkskeleton.so`, while `build-windows.sh` produces `build/vkskeleton.dll`.
 
-> **Verification status: build-only.** The Windows DLL is cross-compiled and
-> checked to export `CreateInterface`; it has not been run inside MetaHookSv
-> or Windows in this repository. Treat it as experimental and keep a backup
-> of your game directory. Joining VAC-secured servers with any renderer hook
-> loaded is at your own risk.
+> **Verification status:** tested with Sven Co-op build 10257 (gamedata
+> `svencoop-10257.json`) and the MetaHookSv release of 2026-11-14, running
+> under Proton 9.0 on Linux (AMD, RADV): menu, map load, world, models,
+> viewmodel and HUD render through Vulkan. Not yet tested on native Windows.
+> Joining VAC-secured servers with any renderer hook loaded is at your own
+> risk.
 
 ## What "compatible" means here
 
@@ -99,6 +100,15 @@ launching the game.
 
 The log is written to `%TEMP%\vkskeleton.log`, or to the file named by
 `VKSKELETON_LOG`.
+
+## Engine framebuffers (`-nofbo`)
+
+The Windows engine normally draws each frame into offscreen framebuffer
+objects at the video-mode resolution and stretches the result to the window.
+vkskeleton only renders draws aimed at the default framebuffer, so that path
+shows a black screen. `IPluginsV4::Init` therefore appends `-nofbo` to the
+engine command line (through MetaHook's `ICommandLine`) unless it is already
+there, and logs `added -nofbo to the engine command line`.
 
 ## Hooks installed by the plugin
 

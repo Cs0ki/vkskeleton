@@ -7576,6 +7576,11 @@ int vkskeleton_win_install_hooks(void *engine, void *client, void *engine_blob,
     return 1;
 }
 
+void vkskeleton_win_log(const char *msg)
+{
+    logmsg(msg);
+}
+
 /* Wrap a client.dll export slot (V_CalcRefdef, CL_CreateMove,
  * HUD_GetStudioModelInterface) with the same hooks used on Linux. */
 void vkskeleton_win_client_export(void **slot, const char *name)
