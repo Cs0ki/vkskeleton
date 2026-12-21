@@ -27,13 +27,13 @@
 #ifndef _CRT_SECURE_NO_WARNINGS
 #define _CRT_SECURE_NO_WARNINGS
 #endif
-/* We define our own GL entry points; MinGW otherwise declares them
- * dllimport, which cannot be combined with a definition in our DLL. */
-#ifndef WINGDIAPI
-#define WINGDIAPI
-#endif
 
 #include <windows.h>
+/* We define our own GL entry points; MinGW otherwise declares them
+ * dllimport, and other source files would then call opengl32's copies.
+ * <windows.h> sets WINGDIAPI itself, so clear it here, before GL/gl.h. */
+#undef WINGDIAPI
+#define WINGDIAPI
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
