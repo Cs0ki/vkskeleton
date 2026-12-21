@@ -2,10 +2,10 @@
 # Cross-build build/vkskeleton.dll: the vkskeleton renderer as a MetaHookSv
 # plugin (Windows x86, IPluginsV4 / "METAHOOK_PLUGIN_API_VERSION004").
 #
-# The Linux renderer is untouched: this script compiles the same renderer
-# core (src/vkskeleton.c) with VKSKELETON_WINDOWS plus the MetaHook adapter
-# (src/metahook_plugin.cpp).  Runtime behaviour under MetaHookSv is not
-# verified by this build; see docs/WINDOWS.md.
+# The Linux renderer is untouched: this script compiles the shared renderer
+# core with VKSKELETON_WINDOWS plus the Win32 platform layer (src/vk_win.c)
+# and MetaHook adapter (src/metahook_plugin.cpp).  Runtime behaviour under
+# MetaHookSv is not verified by this build; see docs/WINDOWS.md.
 #
 # Needs: i686-w64-mingw32-gcc/g++ (or set WINCC/WINCXX), python3, Vulkan
 # headers. Overrides: WINCC, WINCXX, PYTHON, WIN_CFLAGS, WIN_LDFLAGS,
@@ -29,7 +29,7 @@ command -v "$WINCXX" >/dev/null 2>&1 || fail "$WINCXX not found (set WINCXX=...)
     fail "no vulkan/vulkan_win32.h under $VULKAN_INCLUDE"
 
 mkdir -p build
-rm -f build/vkskeleton.dll build/vkskeleton-win.o build/metahook_plugin.o
+rm -f build/vkskeleton.dll build/*-win.o build/metahook_plugin.o
 
 "$PYTHON" tools/gen_shaders.py src/shaders_spirv.h
 
@@ -45,18 +45,38 @@ if [[ -d "$VULKAN_INCLUDE/vk_video" ]]; then
 fi
 
 INCLUDES=(-Isrc "-I$tmp/include")
-FLAGS=(-O2 -fno-stack-protector -Wall -Wno-attributes -Wno-missing-braces -DVKSKELETON_WINDOWS)
+FLAGS=(-O2 -fno-stack-protector -Wall -Wextra -Wno-attributes -Wno-missing-braces -DVKSKELETON_WINDOWS)
 read -r -a USER_CFLAGS <<< "${WIN_CFLAGS:-}"
 read -r -a USER_LDFLAGS <<< "${WIN_LDFLAGS:-}"
 
-"$WINCC" "${FLAGS[@]}" "${INCLUDES[@]}" "${USER_CFLAGS[@]}" \
-    -c src/vkskeleton.c -o build/vkskeleton-win.o
+SRCS=(
+    src/vkskeleton.c
+    src/vk_win.c
+    src/vk_math.c
+    src/vk_vulkan.c
+    src/vk_texture.c
+    src/vk_pipeline.c
+    src/vk_frame.c
+    src/vk_batch.c
+    src/vk_gl_draw.c
+    src/vk_gl_state.c
+    src/vk_freecam.c
+    src/vk_studio.c
+    src/vk_profile.c
+)
+OBJS=()
+for src in "${SRCS[@]}"; do
+    obj="build/$(basename "${src%.c}")-win.o"
+    "$WINCC" "${FLAGS[@]}" "${INCLUDES[@]}" "${USER_CFLAGS[@]}" -c "$src" -o "$obj"
+    OBJS+=("$obj")
+done
 "$WINCXX" "${FLAGS[@]}" "${INCLUDES[@]}" "${USER_CFLAGS[@]}" \
     -c src/metahook_plugin.cpp -o build/metahook_plugin.o
+OBJS+=(build/metahook_plugin.o)
 
 "$WINCXX" -shared -static-libgcc -static-libstdc++ \
     -Wl,--no-undefined "${USER_LDFLAGS[@]}" \
-    -o build/vkskeleton.dll build/vkskeleton-win.o build/metahook_plugin.o \
+    -o build/vkskeleton.dll "${OBJS[@]}" \
     -lopengl32 -lgdi32 -luser32 -lkernel32 \
     -Wl,-Bstatic -lwinpthread -Wl,-Bdynamic
 

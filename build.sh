@@ -26,7 +26,7 @@ command -v "$PYTHON" >/dev/null 2>&1 || fail "python3 not found (set PYTHON=...)
 command -v "$CC" >/dev/null 2>&1 || fail "C compiler not found (set CC=...)"
 
 mkdir -p build
-rm -f build/vkskeleton.o build/vkskeleton.so
+rm -f build/*.o build/vkskeleton.so
 
 "$PYTHON" tools/gen_shaders.py src/shaders_spirv.h
 
@@ -83,7 +83,9 @@ fi
 
 # SSE2 avoids the x87 float copies that dominated the old per-vertex path.
 # -mfpmath=sse is GCC-specific; clang enables the same codegen with -msse2.
-FLAGS=(-m32 -O3 -fPIC -fno-stack-protector -Wall -Wno-missing-braces)
+# -fvisibility=hidden keeps internal cross-TU symbols out of .dynsym so
+# LD_PRELOAD cannot accidentally interpose game/driver symbols.
+FLAGS=(-m32 -O3 -fPIC -fvisibility=hidden -fno-stack-protector -Wall -Wextra -Wno-missing-braces)
 if "$CC" --version 2>/dev/null | head -n 1 | grep -qi clang; then
     FLAGS+=(-msse2)
 else
@@ -92,14 +94,33 @@ fi
 read -r -a USER_CFLAGS <<< "${CFLAGS:-}"
 read -r -a USER_LDFLAGS <<< "${LDFLAGS:-}"
 
-"$CC" "${FLAGS[@]}" "${INCLUDES[@]}" "${USER_CFLAGS[@]}" \
-    -c src/vkskeleton.c -o build/vkskeleton.o
+SRCS=(
+    src/vkskeleton.c
+    src/vk_linux.c
+    src/vk_math.c
+    src/vk_vulkan.c
+    src/vk_texture.c
+    src/vk_pipeline.c
+    src/vk_frame.c
+    src/vk_batch.c
+    src/vk_gl_draw.c
+    src/vk_gl_state.c
+    src/vk_freecam.c
+    src/vk_studio.c
+    src/vk_profile.c
+)
+OBJS=()
+for src in "${SRCS[@]}"; do
+    obj="build/$(basename "${src%.c}").o"
+    "$CC" "${FLAGS[@]}" "${INCLUDES[@]}" "${USER_CFLAGS[@]}" -c "$src" -o "$obj"
+    OBJS+=("$obj")
+done
 
 # -nostdlib: the versioned 32-bit libraries above provide everything, so no
 # 32-bit -dev symlinks are required.  -z defs catches missing symbols here
 # instead of at LD_PRELOAD time.
 "$CC" -m32 -nostdlib -shared -Wl,-z,defs "${USER_LDFLAGS[@]}" \
-    -o build/vkskeleton.so build/vkskeleton.o "${LIBS[@]}"
+    -o build/vkskeleton.so "${OBJS[@]}" "${LIBS[@]}"
 
 printf 'linked against: %s\n' "${LIBS[*]}"
 echo "built: $(pwd)/build/vkskeleton.so"

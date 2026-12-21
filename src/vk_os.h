@@ -7,8 +7,8 @@
  *                               MetaHookSv plugin DLL (IPluginsV4).
  *
  * Keep this file free of renderer logic: every platform-dependent type or
- * call used by vkskeleton.c is defined here so the renderer core stays one
- * translation unit on both systems.
+ * call used by the renderer core is defined here so the renderer compiles
+ * cleanly on both systems.
  */
 #pragma once
 
@@ -49,6 +49,7 @@
 
 /* GoldSrc calls GL through __stdcall on Windows; cdecl on Linux/GLX. */
 #define VKAPI __stdcall
+#define VKS_EXPORT
 
 typedef void *vk_display_t;       /* unused on Win32 */
 typedef HWND vk_window_t;
@@ -66,6 +67,13 @@ typedef int vk_fd_t;
 
 #define VKSKELETON_LINUX 1
 
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+
+/* Keep system/GL/X11/Vulkan declarations at default visibility when building
+ * with -fvisibility=hidden so exported hooks match without warnings. */
+#pragma GCC visibility push(default)
 #include <dlfcn.h>
 #include <GL/gl.h>
 #include <GL/glx.h>
@@ -82,8 +90,10 @@ typedef int vk_fd_t;
 #include <unistd.h>
 #include <pthread.h>
 #include <time.h>
+#pragma GCC visibility pop
 
 #define VKAPI                     /* cdecl */
+#define VKS_EXPORT __attribute__((visibility("default")))
 
 typedef Display *vk_display_t;
 typedef Window vk_window_t;
