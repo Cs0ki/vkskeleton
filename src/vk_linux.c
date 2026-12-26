@@ -225,9 +225,19 @@ VKS_EXPORT Window XCreateSimpleWindow(Display *dpy, Window parent, int x, int y,
 
 VKS_EXPORT int XDestroyWindow(Display *dpy, Window window)
 {
+    int i;
+
     if (!real_x_destroy_window)
         real_x_destroy_window =
             (fn_x_destroy_window)next_symbol("XDestroyWindow");
+    if (window) {
+        for (i = 0; i < tracked_count; i++) {
+            if (tracked[i].dpy == dpy && tracked[i].window == window) {
+                tracked[i] = tracked[--tracked_count];
+                break;
+            }
+        }
+    }
     if (window && window == vk_win) {
         logf_msg("vkskeleton: XDestroyWindow on the Vulkan window %lu\n",
                  (unsigned long)window);

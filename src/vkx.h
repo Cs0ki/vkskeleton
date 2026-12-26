@@ -76,3 +76,19 @@ __attribute__((weak)) void vkx_create_move(float frametime, void *cmd,
  * its view.  `ref_params` is the HL SDK ref_params_t (vieworg floats 0-2,
  * viewangles 3-5, forward/right/up 6-14, frametime 15). */
 __attribute__((weak)) void vkx_view(float *ref_params);
+
+/* Picture-in-picture VR optical scope (sniper rifle, crossbow, etc.).
+ * Called on the game thread with vkx_eyes.  Return nonzero to render a
+ * magnified scope camera pass into an offscreen square target and draw a
+ * circular optical lens + crosshair onto the weapon in both eye views. */
+typedef struct vkx_scope {
+    float view[16];     /* head eye space -> scope camera space (col-major) */
+    float tan_half;     /* symmetric half-FOV tangent of scope camera */
+    float center[3];    /* lens disc center in head eye space (game units) */
+    float right[3];     /* lens disc unit +X axis in head eye space */
+    float up[3];        /* lens disc unit +Y axis in head eye space */
+    float radius;       /* lens disc radius (game units) */
+    float reticle;      /* 0 = sniper mil-dot, 1 = crossbow, 2 = acog */
+    float zoomed;       /* 0 = standby optic, 1 = zoomed (SetFOV active) */
+} vkx_scope_t;
+__attribute__((weak)) int vkx_scope(vkx_scope_t *scope);

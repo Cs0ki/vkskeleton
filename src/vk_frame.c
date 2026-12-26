@@ -47,12 +47,19 @@ static vkx_eye_t rec_eyes[2];
 static int rec_hud;               /* module wants the HUD separate */
 static int rec_vm_valid;          /* vkx_viewmodel: move the viewmodel */
 static float rec_vm[16];
+static int rec_scope_valid;       /* vkx_scope: PiP magnified VR scope */
+static vkx_scope_t rec_scope;
+static float rec_persp_proj[16];  /* snapshot of last_persp_proj */
+static uint32_t laser_batch = ~0u;/* game thread: batch index of VR laser */
+static uint32_t rec_laser_batch = ~0u;
 static int cur_eye = -1;          /* replay target: -1 swapchain, else eye */
 static VkRect2D cur_rect;         /* replay target area */
 static size_t rec_vertex_count;
 static int rec_has_upload;
 static float rec_clear_color[4];
 static float rec_proj_tan[4];     /* snapshot for vkx_frame_end */
+
+#define SCOPE_TEX_SIZE 640u
 
 typedef struct {
     VkImage image, depth;
@@ -61,7 +68,8 @@ typedef struct {
     VkFramebuffer fb;
     VkExtent2D extent;
 } view_target_t;
-static view_target_t eye_tg, hud_tg, *cur_tg;
+static view_target_t eye_tg, hud_tg, scope_tg, *cur_tg;
+static VkDescriptorSet scope_desc_set;
 static VkRenderPass eye_pass;
 static VkFormat eye_pass_format;
 
@@ -229,6 +237,7 @@ static int target_resources(view_target_t *t, VkExtent2D want)
         /* shortcut: the other target keeps a framebuffer of the old pass
          * until its own size check recreates it; formats rarely change */
         target_destroy(t == &eye_tg ? &hud_tg : &eye_tg);
+        target_destroy(&scope_tg);
         p_vkDestroyRenderPass(device, eye_pass, NULL);
         eye_pass = VK_NULL_HANDLE;
     }
@@ -288,6 +297,79 @@ static int target_resources(view_target_t *t, VkExtent2D want)
     }
     logf_msg("vkskeleton: %s target %ux%u\n", t == &hud_tg ? "HUD" : "eye",
              want.width, want.height);
+    return 1;
+}
+
+/* Allocate/recreate the PiP scope render target (sampled in the eye pass). */
+static int scope_target_resources(VkExtent2D want)
+{
+    VkFramebufferCreateInfo fci = {0};
+    VkImageView views[2];
+    VkDescriptorImageInfo dii = {0};
+    VkWriteDescriptorSet wds = {0};
+
+    if (!eye_pass || !scope_pipeline)
+        return 0;
+    if (scope_tg.fb && scope_tg.extent.width == want.width &&
+        scope_tg.extent.height == want.height &&
+        eye_pass_format == swap_format && scope_desc_set)
+        return 1;
+    pthread_mutex_lock(&queue_mtx);
+    p_vkDeviceWaitIdle(device);
+    pthread_mutex_unlock(&queue_mtx);
+    target_destroy(&scope_tg);
+    scope_tg.extent = want;
+    if (!target_alloc(&scope_tg, swap_format,
+                      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                          VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                          VK_IMAGE_USAGE_SAMPLED_BIT,
+                      VK_IMAGE_ASPECT_COLOR_BIT, &scope_tg.image,
+                      &scope_tg.mem, &scope_tg.view) ||
+        !target_alloc(&scope_tg, VK_DEPTH_FORMAT,
+                      VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+                      VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT,
+                      &scope_tg.depth, &scope_tg.depth_mem,
+                      &scope_tg.depth_view)) {
+        logmsg("vkskeleton: scope target allocation failed\n");
+        target_destroy(&scope_tg);
+        return 0;
+    }
+    views[0] = scope_tg.view;
+    views[1] = scope_tg.depth_view;
+    fci.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+    fci.renderPass = eye_pass;
+    fci.attachmentCount = 2;
+    fci.pAttachments = views;
+    fci.width = want.width;
+    fci.height = want.height;
+    fci.layers = 1;
+    if (p_vkCreateFramebuffer(device, &fci, NULL, &scope_tg.fb) != VK_SUCCESS) {
+        target_destroy(&scope_tg);
+        return 0;
+    }
+    if (!scope_desc_set) {
+        VkDescriptorSetAllocateInfo dsai = {0};
+        dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+        dsai.descriptorPool = descriptor_pool;
+        dsai.descriptorSetCount = 1;
+        dsai.pSetLayouts = &descriptor_layout;
+        if (p_vkAllocateDescriptorSets(device, &dsai, &scope_desc_set) !=
+            VK_SUCCESS) {
+            scope_desc_set = VK_NULL_HANDLE;
+            return 0;
+        }
+    }
+    dii.sampler = sampler_linear_clamp;
+    dii.imageView = scope_tg.view;
+    dii.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    wds.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    wds.dstSet = scope_desc_set;
+    wds.dstBinding = 0;
+    wds.descriptorCount = 1;
+    wds.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    wds.pImageInfo = &dii;
+    p_vkUpdateDescriptorSets(device, 1, &wds, 0, NULL);
+    logf_msg("vkskeleton: scope target %ux%u\n", want.width, want.height);
     return 1;
 }
 
@@ -360,6 +442,24 @@ static const float *replay_mat(uint32_t mi, float *out)
 
     if (cur_eye < 0 || cur_eye == VIEW_HUD || !mat_is_3d(mi))
         return s;
+    if (cur_eye == VIEW_SCOPE) {
+        float th = rec_scope.tan_half;
+        if (th < 0.03f) th = 0.03f;
+        if (th > 0.80f) th = 0.80f;
+        memset(&p, 0, sizeof(p));
+        p.m[0] = 1.0f / th;
+        p.m[5] = 1.0f / th;
+        p.m[10] = s[20 + 10]; /* the game's near/far mapping */
+        p.m[11] = -1.0f;
+        p.m[14] = s[20 + 14];
+        memcpy(mv.m, s + 36, sizeof(mv.m));
+        memcpy(ev.m, rec_scope.view, sizeof(ev.m));
+        mat_mul(&t, &ev, &mv);
+        mat_mul(&t, &p, &t);
+        fix_clip(t.m, s[52], s[53], out);
+        memcpy(out + 16, s + 16, 4 * sizeof(float));
+        return out;
+    }
     e = &rec_eyes[cur_eye];
     l = e->tan[0]; r = e->tan[1]; d = e->tan[2]; u = e->tan[3];
     memset(&p, 0, sizeof(p));
@@ -396,6 +496,7 @@ static void target_start(VkCommandBuffer cb, view_target_t *t)
     image_barrier(cb, t->image, VK_IMAGE_ASPECT_COLOR_BIT,
                   VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                   0, 0, VK_PIPELINE_STAGE_TRANSFER_BIT |
+                            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
                             VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
                   VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
     image_barrier(cb, t->depth,
@@ -408,12 +509,102 @@ static void target_start(VkCommandBuffer cb, view_target_t *t)
     cur_tg = t;
 }
 
+/* Composite the magnified PiP scope lens disc into eye `eye_idx`. */
+static void draw_scope_lens(VkCommandBuffer cb, int eye_idx)
+{
+    const vkx_eye_t *e = &rec_eyes[eye_idx];
+    float l = e->tan[0], r = e->tan[1], d = e->tan[2], u = e->tan[3];
+    mat4 p, ev, md, t;
+    struct {
+        float mvp[16];
+        float params0[4];
+        float params1[4];
+    } pc;
+    float back[3], eye_head[3], v[3], d_back, off_x, off_y, px, py;
+    int k;
+
+    if (!scope_pipeline || !scope_desc_set || rec_persp_proj[11] > -0.5f)
+        return;
+
+    /* Scope ocular back axis (+Z_hand pointing from lens toward shooter's eye) */
+    back[0] = rec_scope.right[1] * rec_scope.up[2] -
+              rec_scope.right[2] * rec_scope.up[1];
+    back[1] = rec_scope.right[2] * rec_scope.up[0] -
+              rec_scope.right[0] * rec_scope.up[2];
+    back[2] = rec_scope.right[0] * rec_scope.up[1] -
+              rec_scope.right[1] * rec_scope.up[0];
+
+    /* Local disc [-1,1]^2 -> head eye space */
+    memset(&md, 0, sizeof(md));
+    for (k = 0; k < 3; k++) {
+        md.m[0 + k] = rec_scope.right[k] * rec_scope.radius;
+        md.m[4 + k] = rec_scope.up[k] * rec_scope.radius;
+        md.m[8 + k] = back[k];
+        md.m[12 + k] = rec_scope.center[k];
+    }
+    md.m[15] = 1.0f;
+
+    /* Eye projection using the game's near/far + viewmodel depth range [0, 0.3] */
+    memset(&p, 0, sizeof(p));
+    p.m[0] = 2.0f / (r - l);
+    p.m[5] = 2.0f / (u - d);
+    p.m[8] = (r + l) / (r - l);
+    p.m[9] = (u + d) / (u - d);
+    p.m[10] = rec_persp_proj[10];
+    p.m[11] = -1.0f;
+    p.m[14] = rec_persp_proj[14];
+    memcpy(ev.m, e->eye, sizeof(ev.m));
+    mat_mul(&t, &ev, &md);
+    mat_mul(&t, &p, &t);
+    fix_clip(t.m, 0.15f, 0.15f, pc.mvp);
+
+    /* Per-eye parallax: eye pupil position in head eye space = -R * t_eye */
+    for (k = 0; k < 3; k++) {
+        eye_head[k] = -(e->eye[k * 4 + 0] * e->eye[12] +
+                        e->eye[k * 4 + 1] * e->eye[13] +
+                        e->eye[k * 4 + 2] * e->eye[14]);
+        v[k] = eye_head[k] - rec_scope.center[k];
+    }
+    d_back = v[0] * back[0] + v[1] * back[1] + v[2] * back[2];
+    off_x = v[0] * rec_scope.right[0] + v[1] * rec_scope.right[1] +
+            v[2] * rec_scope.right[2];
+    off_y = v[0] * rec_scope.up[0] + v[1] * rec_scope.up[1] +
+            v[2] * rec_scope.up[2];
+    if (d_back <= 0.1f) {
+        px = 3.0f;
+        py = 3.0f;
+    } else {
+        float sc = rec_scope.radius * 2.5f + d_back * 0.28f;
+        px = off_x / sc;
+        py = off_y / sc;
+    }
+
+    pc.params0[0] = px;
+    pc.params0[1] = py;
+    pc.params0[2] = rec_scope.reticle;
+    pc.params0[3] = rec_scope.zoomed;
+    pc.params1[0] = 0.10f;  /* convex lens barrel distortion */
+    pc.params1[1] = 0.008f; /* subtle chromatic aberration at rim */
+    pc.params1[2] = 0.96f;  /* off-axis scope shadow strength */
+    pc.params1[3] = 0.95f;  /* illuminated reticle glow */
+
+    p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, scope_pipeline);
+    p_vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                              scope_pipeline_layout, 0, 1, &scope_desc_set, 0,
+                              NULL);
+    p_vkCmdPushConstants(cb, scope_pipeline_layout,
+                         VK_SHADER_STAGE_VERTEX_BIT |
+                             VK_SHADER_STAGE_FRAGMENT_BIT,
+                         0, sizeof(pc), &pc);
+    p_vkCmdDraw(cb, 6, 1, 0, 0);
+}
+
 /* Replay the frame per eye (and the HUD); returns 1 if the eye target
  * holds the eyes, *hud set if the HUD target holds the HUD. */
 static int record_eyes(VkCommandBuffer cb, int *hud)
 {
     VkExtent2D want;
-    int e;
+    int e, scope_ready = 0;
 
     *hud = 0;
     if (!rec_eye_count || !rec_cmd_count || !vertex_map)
@@ -422,6 +613,26 @@ static int record_eyes(VkCommandBuffer cb, int *hud)
     want.height = rec_eye_extent.height;
     if (!target_resources(&eye_tg, want))
         return 0;
+    if (rec_scope_valid) {
+        VkExtent2D sw = {SCOPE_TEX_SIZE, SCOPE_TEX_SIZE};
+        if (scope_target_resources(sw)) {
+            target_start(cb, &scope_tg);
+            cur_eye = VIEW_SCOPE;
+            cur_rect.offset.x = cur_rect.offset.y = 0;
+            cur_rect.extent = sw;
+            eye_begin(cb, 1);
+            replay_cmds(cb);
+            p_vkCmdEndRenderPass(cb);
+            image_barrier(cb, scope_tg.image, VK_IMAGE_ASPECT_COLOR_BIT,
+                          VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                          VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                          VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                          VK_ACCESS_SHADER_READ_BIT,
+                          VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                          VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+            scope_ready = 1;
+        }
+    }
     target_start(cb, &eye_tg);
     for (e = 0; e < rec_eye_count; e++) {
         cur_eye = e;
@@ -430,6 +641,8 @@ static int record_eyes(VkCommandBuffer cb, int *hud)
         cur_rect.extent = rec_eye_extent;
         eye_begin(cb, 1);
         replay_cmds(cb);
+        if (scope_ready)
+            draw_scope_lens(cb, e);
         p_vkCmdEndRenderPass(cb);
     }
     if (rec_hud && target_resources(&hud_tg, swap_extent)) {
@@ -644,8 +857,8 @@ static void replay_cmds(VkCommandBuffer cb)
             continue;
         }
         if (c->type == FCMD_COPY) {
-            if (cur_eye == VIEW_HUD)
-                continue; /* mirrors are 3D */
+            if (cur_eye == VIEW_HUD || cur_eye == VIEW_SCOPE)
+                continue; /* mirrors are 3D eye views only */
             record_framebuffer_copy(cb, c);
             /* new render pass: rebind everything */
             p_vkCmdBindVertexBuffers(cb, 0, 1, &vertex_buffer, &offset);
@@ -664,10 +877,16 @@ static void replay_cmds(VkCommandBuffer cb)
             uint32_t slot2 = b->tex2;
             uint32_t pkey = b->pkey;
 
-            /* separate HUD: 2D only in the HUD target, 3D only in eyes */
-            if (rec_hud && cur_eye >= 0 &&
-                mat_is_3d(b->mat) != (cur_eye != VIEW_HUD))
+            /* PiP scope pass: 3D world only (skip HUD, viewmodel, VR laser) */
+            if (cur_eye == VIEW_SCOPE) {
+                if (!mat_is_3d(b->mat) || rec_mats[b->mat][52] < 0.45f ||
+                    c->a == rec_laser_batch)
+                    continue;
+            } else if (rec_hud && cur_eye >= 0 &&
+                       mat_is_3d(b->mat) != (cur_eye != VIEW_HUD)) {
+                /* separate HUD: 2D only in the HUD target, 3D only in eyes */
                 continue;
+            }
             if (cur_eye == VIEW_HUD)
                 pkey |= PKEY_HUD_ALPHA;
 
@@ -931,6 +1150,7 @@ static void append_laser(void)
     frame_cmds[frame_cmd_count].type = FCMD_DRAW;
     frame_cmds[frame_cmd_count].a = frame_batch_count;
     frame_cmd_count++;
+    laser_batch = frame_batch_count;
     b = &frame_batches[frame_batch_count++];
     memset(b, 0, sizeof(*b));
     b->first = (uint32_t)frame_index_count;
@@ -970,7 +1190,9 @@ int submit_frame(void)
         rec_has_upload = 0;
     }
     flush_world_batches();
+    laser_batch = ~0u;
     append_laser();
+    rec_laser_batch = laser_batch;
     rec_slot = cur_frame;
     rec_cmds = frame_cmds;
     rec_cmd_count = frame_slot_ready ? frame_cmd_count : 0;
@@ -979,9 +1201,12 @@ int submit_frame(void)
     rec_vertex_count = frame_vertex_count;
     memcpy(rec_clear_color, clear_color, sizeof(rec_clear_color));
     memcpy(rec_proj_tan, last_proj_tan, sizeof(rec_proj_tan));
+    memcpy(rec_persp_proj, last_persp_proj, sizeof(rec_persp_proj));
     rec_eye_count = vkx_eyes ? vkx_eyes(&rec_eye_extent, rec_eyes) : 0;
     rec_hud = rec_eye_count && vkx_hud && vkx_hud();
     rec_vm_valid = rec_eye_count && vkx_viewmodel && vkx_viewmodel(rec_vm);
+    rec_scope_valid = rec_eye_count && last_persp_proj[11] < -0.5f &&
+                      vkx_scope && vkx_scope(&rec_scope);
     if (rec_eye_count < 0 || rec_eye_count > 2 || !rec_eye_extent.width ||
         !rec_eye_extent.height || rec_eye_extent.width > 8192 ||
         rec_eye_extent.height > 8192)

@@ -482,7 +482,8 @@ VKS_EXPORT void VKAPI glBindFramebufferEXT(GLenum target, GLuint framebuffer)
     if (!real_gl_bind_framebuffer)
         real_gl_bind_framebuffer =
             (fn_gl_bind_framebuffer)next_symbol("glBindFramebufferEXT");
-    if (geometry_enabled) {
+    /* GL_READ_FRAMEBUFFER (0x8CA8) does not change the draw target. */
+    if (geometry_enabled && target != 0x8CA8u) {
         if (current_framebuffer == 0 && framebuffer != 0)
             flush_world_batches();
         current_framebuffer = framebuffer;
@@ -496,7 +497,7 @@ VKS_EXPORT void VKAPI glBindFramebufferEXT(GLenum target, GLuint framebuffer)
 
 static void VKAPI vkdbg_glBindFramebuffer(GLenum target, GLuint fb)
 {
-    if (geometry_enabled) {
+    if (geometry_enabled && target != 0x8CA8u) {
         if (current_framebuffer == 0 && fb != 0)
             flush_world_batches();
         current_framebuffer = fb;

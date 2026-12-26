@@ -129,14 +129,16 @@ launch = '${GAMEROOT}/${GAMEEXE}" ${GAMEPARAMS}\n'
 if anchor not in text or launch not in text:
     sys.exit("svencoop.sh layout not recognised; not hooking it")
 text = text.replace(anchor, hook + anchor, 1)
-# append: the engine restarts itself on video changes (exit 42 + loop)
-text = text.replace(launch, launch[:-1] + f" >> {out} 2>&1\n", 1)
+# append: the engine restarts itself on video changes (exit 42 + loop);
+# -nofbo disables GoldSrc's fullscreen offscreen FBO backbuffer (which
+# vkskeleton does not emulate and would otherwise show a black screen).
+text = text.replace(launch, launch[:-1] + f" -nofbo >> {out} 2>&1\n", 1)
 launcher.write_text(text)
 PY
 [[ $? -eq 0 ]] || exit 1
 
 rm -f "$VK_LOG".* "$STDOUT_LOG"
-steam -applaunch 225840 -nosteamoverlay "$@" >/dev/null 2>&1 &
+steam -applaunch 225840 -nosteamoverlay -nofbo "$@" >/dev/null 2>&1 &
 
 echo "waiting for the game to start..."
 for _ in $(seq 1 1200); do

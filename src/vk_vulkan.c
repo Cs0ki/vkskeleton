@@ -29,6 +29,10 @@ VkRenderPass render_pass_load;
 VkShaderModule vert_module;
 VkShaderModule frag_module;
 VkPipelineLayout pipeline_layout;
+VkPipelineLayout scope_pipeline_layout;
+VkPipeline scope_pipeline;
+static VkShaderModule scope_vert_module;
+static VkShaderModule scope_frag_module;
 static VkCommandPool cmd_pool;
 VkCommandBuffer cmd_buffers[16];
 VkBuffer vertex_buffer;
@@ -407,6 +411,117 @@ static int create_skin_resources(void)
     return 1;
 }
 
+static int create_scope_resources(void)
+{
+    VkShaderModuleCreateInfo smci = {0};
+    VkPipelineLayoutCreateInfo plci = {0};
+    VkPushConstantRange pcr = {0};
+    VkPipelineShaderStageCreateInfo stages[2];
+    VkPipelineVertexInputStateCreateInfo visa = {0};
+    VkPipelineInputAssemblyStateCreateInfo pia = {0};
+    VkPipelineViewportStateCreateInfo pvs = {0};
+    VkPipelineRasterizationStateCreateInfo prs = {0};
+    VkPipelineMultisampleStateCreateInfo pms = {0};
+    VkPipelineColorBlendAttachmentState cba = {0};
+    VkPipelineColorBlendStateCreateInfo cbs = {0};
+    VkPipelineDepthStencilStateCreateInfo dss = {0};
+    VkPipelineDynamicStateCreateInfo dyn = {0};
+    VkGraphicsPipelineCreateInfo gpci = {0};
+    static const VkDynamicState dyn_states[2] = {
+        VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+
+    smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    smci.codeSize = VK_SCOPE_VERTEX_SPIRV_BYTES;
+    smci.pCode = vk_scope_vertex_spirv;
+    if (p_vkCreateShaderModule(device, &smci, NULL, &scope_vert_module) !=
+        VK_SUCCESS)
+        return 0;
+    smci.codeSize = VK_SCOPE_FRAGMENT_SPIRV_BYTES;
+    smci.pCode = vk_scope_fragment_spirv;
+    if (p_vkCreateShaderModule(device, &smci, NULL, &scope_frag_module) !=
+        VK_SUCCESS)
+        return 0;
+
+    pcr.stageFlags =
+        VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+    pcr.offset = 0;
+    pcr.size = 96; /* mat4 mvp + vec4 params0 + vec4 params1 */
+    plci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    plci.setLayoutCount = 1;
+    plci.pSetLayouts = &descriptor_layout;
+    plci.pushConstantRangeCount = 1;
+    plci.pPushConstantRanges = &pcr;
+    if (p_vkCreatePipelineLayout(device, &plci, NULL, &scope_pipeline_layout) !=
+        VK_SUCCESS)
+        return 0;
+
+    memset(stages, 0, sizeof(stages));
+    stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+    stages[0].module = scope_vert_module;
+    stages[0].pName = "main";
+    stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+    stages[1].module = scope_frag_module;
+    stages[1].pName = "main";
+
+    visa.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+    pia.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+    pia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    pvs.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+    pvs.viewportCount = 1;
+    pvs.scissorCount = 1;
+    prs.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+    prs.polygonMode = VK_POLYGON_MODE_FILL;
+    prs.cullMode = VK_CULL_MODE_NONE;
+    prs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    prs.lineWidth = 1.0f;
+    pms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+    pms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+
+    cba.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+                         VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+    cba.blendEnable = VK_TRUE;
+    cba.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+    cba.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+    cba.colorBlendOp = VK_BLEND_OP_ADD;
+    cba.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+    cba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+    cba.alphaBlendOp = VK_BLEND_OP_ADD;
+    cbs.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+    cbs.attachmentCount = 1;
+    cbs.pAttachments = &cba;
+
+    dss.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
+    dss.depthTestEnable = VK_TRUE;
+    dss.depthWriteEnable = VK_TRUE;
+    dss.depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
+
+    dyn.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
+    dyn.dynamicStateCount = 2;
+    dyn.pDynamicStates = dyn_states;
+
+    gpci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+    gpci.stageCount = 2;
+    gpci.pStages = stages;
+    gpci.pVertexInputState = &visa;
+    gpci.pInputAssemblyState = &pia;
+    gpci.pViewportState = &pvs;
+    gpci.pRasterizationState = &prs;
+    gpci.pMultisampleState = &pms;
+    gpci.pDepthStencilState = &dss;
+    gpci.pColorBlendState = &cbs;
+    gpci.pDynamicState = &dyn;
+    gpci.layout = scope_pipeline_layout;
+    gpci.renderPass = render_pass;
+    gpci.subpass = 0;
+    if (p_vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &gpci, NULL,
+                                    &scope_pipeline) != VK_SUCCESS)
+        return 0;
+    logmsg("vkskeleton: VR scope zoom pipeline ready\n");
+    return 1;
+}
+
 static int create_graphics_resources(void)
 {
     VkAttachmentDescription color_att = {0};
@@ -653,6 +768,7 @@ static int create_graphics_resources(void)
         return 0;
     }
     logmsg("vkskeleton: pipeline layout ready\n");
+    create_scope_resources();
 
     /* graphics pipelines are created on first use: get_pipeline() */
 

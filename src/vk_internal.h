@@ -67,6 +67,7 @@
 #define GL_RGB_SCALE_ENUM 0x8573
 
 #define VIEW_HUD 2                /* cur_eye value of the HUD replay */
+#define VIEW_SCOPE 3              /* cur_eye value of the PiP scope replay */
 
 enum {
     BLEND_OPAQUE = 0,
@@ -387,6 +388,8 @@ extern VkRenderPass render_pass_load;
 extern VkShaderModule vert_module;
 extern VkShaderModule frag_module;
 extern VkPipelineLayout pipeline_layout;
+extern VkPipelineLayout scope_pipeline_layout;
+extern VkPipeline scope_pipeline;
 extern VkCommandBuffer cmd_buffers[16];
 extern VkBuffer vertex_buffer;
 extern void *vertex_map;
